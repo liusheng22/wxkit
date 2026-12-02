@@ -1,4 +1,6 @@
 use anyhow::Result;
+#[path = "cli/phase2.rs"]
+mod phase2;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::{
@@ -13,6 +15,8 @@ fn run(root: &Path, user: &Path, args: &[&OsStr]) -> Result<Output> {
     command
         .env("HOME", user)
         .env("USERPROFILE", user)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
         .env("XDG_DATA_HOME", user.join("data"))
         .env("XDG_CACHE_HOME", user.join("cache"))
         .env("LOCALAPPDATA", user.join("local"));

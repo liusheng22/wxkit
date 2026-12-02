@@ -40,8 +40,7 @@ pub fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 
 // 逐段解析实际父目录，包括符号链接、尚未创建的目录和 ..。
 // 在创建目录或临时文件之前完成检查。
-pub fn outside_source(source: &Path, path: &Path) -> Result<PathBuf> {
-    let source = source.canonicalize()?;
+fn resolve_path(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut resolved = PathBuf::new();
     for component in absolute.components() {
@@ -62,8 +61,21 @@ pub fn outside_source(source: &Path, path: &Path) -> Result<PathBuf> {
             }
         }
     }
+    Ok(resolved)
+}
+
+pub fn outside_source(source: &Path, path: &Path) -> Result<PathBuf> {
+    let source = resolve_path(source)?;
+    let exists = source.try_exists()?;
+    let resolved = resolve_path(path)?;
     for ancestor in resolved.ancestors() {
-        if ancestor == source || same_directory(ancestor, &source)? {
+        if ancestor == source
+            || (exists && same_directory(ancestor, &source)?)
+            || (!exists
+                && cfg!(any(target_os = "macos", windows))
+                && ancestor.to_string_lossy().to_lowercase()
+                    == source.to_string_lossy().to_lowercase())
+        {
             bail!("目标路径位于微信数据目录内");
         }
     }

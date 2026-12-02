@@ -1,0 +1,133 @@
+pub mod contact;
+pub mod emoji;
+pub mod message;
+pub mod session;
+
+use crate::core::{accounts::Db, cache, keystore::Store, paths::outside_source};
+use anyhow::{Context, Result};
+use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use std::{fs, io::Read, path::Path};
+
+pub struct Databases<'a> {
+    pub root: &'a Path,
+    pub cache: &'a Path,
+    pub wxid: &'a str,
+    pub dbs: &'a [Db],
+    pub store: &'a Store,
+}
+
+impl Databases<'_> {
+    pub fn read<T>(&self, rel: &str, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let db = self
+            .dbs
+            .iter()
+            .find(|db| db.rel_path == rel)
+            .with_context(|| format!("未找到 {rel}"))?;
+        let snap = cache::snapshot(
+            self.root,
+            self.cache,
+            self.wxid,
+            db,
+            self.store.keys.get(rel),
+        )?;
+        query(&open_readonly(&snap.path)?)
+    }
+}
+
+pub fn open_readonly(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+    Ok(conn)
+}
+
+fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=? COLLATE NOCASE)", [name], |r| r.get(0))
+}
+
+pub fn write_export(
+    root: &Path,
+    out: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
+    let path = outside_source(root, out)?;
+    let dir = path.parent().context("导出路径缺少父目录")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    write(tmp.as_file_mut())?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+const TEXT_LIMIT: usize = 4 * 1024 * 1024;
+const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
+
+// 在初始化解码器前限制帧声明的历史窗口。单段帧使用内容长度作为窗口。
+fn bounded_window(frame: &[u8]) -> Option<bool> {
+    let (&descriptor, rest) = frame.strip_prefix(ZSTD_MAGIC)?.split_first()?;
+    if descriptor & 0x20 == 0 {
+        let window = *rest.first()?;
+        let base = 1u64 << (10 + (window >> 3));
+        return Some(base + base / 8 * u64::from(window & 7) <= TEXT_LIMIT as u64);
+    }
+    let start = [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let width = [1, 2, 4, 8][usize::from(descriptor >> 6)];
+    let mut size = [0; 8];
+    size[..width].copy_from_slice(rest.get(start..start + width)?);
+    Some(u64::from_le_bytes(size) <= (TEXT_LIMIT - if width == 2 { 256 } else { 0 }) as u64)
+}
+
+pub fn decode_wcdb_text(value: ValueRef<'_>, compression_type: Option<i64>) -> String {
+    let bytes = match value {
+        ValueRef::Text(b) | ValueRef::Blob(b) => b,
+        _ => return String::new(),
+    };
+    if compression_type != Some(4) && !bytes.starts_with(ZSTD_MAGIC) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if bounded_window(bytes) != Some(true) {
+        return String::new();
+    }
+    let Ok(decoder) = ruzstd::decoding::StreamingDecoder::new(bytes) else {
+        return String::new();
+    };
+    let mut output = Vec::new();
+    if decoder
+        .take(TEXT_LIMIT as u64 + 1)
+        .read_to_end(&mut output)
+        .is_err()
+        || output.len() > TEXT_LIMIT
+    {
+        return String::new();
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wcdb_text_handles_lossy_input_truncation_and_expansion() {
+        let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 3, 25, 0, 0, b'a', b'b', b'c'];
+        for ct in [None, Some(4)] {
+            assert_eq!(decode_wcdb_text(ValueRef::Blob(&frame), ct), "abc");
+        }
+        assert_eq!(decode_wcdb_text(ValueRef::Text(&[b'x', 0xff]), None), "x�");
+        assert_eq!(decode_wcdb_text(ValueRef::Null, None), "");
+        assert_eq!(decode_wcdb_text(ValueRef::Blob(&frame[..8]), Some(4)), "");
+        assert_eq!(decode_wcdb_text(ValueRef::Blob(&[0; 9]), Some(4)), "");
+
+        // 未声明总长度的帧，用 33 个 RLE 块产生超过 4 MiB 的解码输出。
+        let mut large = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0x38];
+        for i in 0..33 {
+            let header = ((128 * 1024u32) << 3) | 2 | u32::from(i == 32);
+            large.extend_from_slice(&header.to_le_bytes()[..3]);
+            large.push(b'a');
+        }
+        assert!(decode_wcdb_text(ValueRef::Blob(&large), None).is_empty());
+        assert_eq!(
+            bounded_window(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0xff]),
+            Some(false)
+        );
+    }
+}

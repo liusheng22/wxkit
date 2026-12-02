@@ -6,11 +6,16 @@ use crate::{
         paths::{data_root, home, outside_source},
         sqlcipher::KeyMode,
     },
+    domain::{
+        self,
+        contact::{self, ContactBook},
+        emoji, message, session, Databases,
+    },
     platform,
 };
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -52,6 +57,127 @@ enum Command {
     /// 查看库清单、表结构或导出快照
     #[command(subcommand)]
     Db(Database),
+    /// 查询联系人与群成员
+    #[command(subcommand)]
+    Contacts(Contacts),
+    /// 查看会话与未读数
+    #[command(subcommand)]
+    Sessions(Sessions),
+    /// 查询、搜索和导出聊天记录
+    #[command(subcommand)]
+    Messages(Messages),
+    /// 提取表情地址或下载图片
+    #[command(subcommand)]
+    Emoji(Emoji),
+}
+
+#[derive(Subcommand)]
+enum Contacts {
+    List {
+        #[arg(long, default_value="all", value_parser=["all","person","group","official"])]
+        kind: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    Members {
+        #[arg(long)]
+        chat: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum Sessions {
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        include_hidden: bool,
+    },
+}
+
+#[derive(Args)]
+struct MessageRange {
+    #[arg(long, allow_hyphen_values = true)]
+    since: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    until: Option<String>,
+    #[arg(long)]
+    raw: bool,
+}
+
+#[derive(Subcommand)]
+enum Messages {
+    List {
+        #[arg(long)]
+        chat: String,
+        #[command(flatten)]
+        range: MessageRange,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        desc: bool,
+    },
+    Search {
+        keyword: String,
+        #[arg(long)]
+        chat: Option<String>,
+        #[command(flatten)]
+        range: MessageRange,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Export {
+        #[arg(long)]
+        chat: String,
+        #[arg(long, value_parser=["md","jsonl"])]
+        format: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[command(flatten)]
+        range: MessageRange,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Emoji {
+    Urls {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        print: bool,
+    },
+    Export(EmojiExport),
+}
+
+#[derive(Args)]
+struct EmojiExport {
+    #[arg(long)]
+    urls_file: Option<PathBuf>,
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 50)]
+    group_size: usize,
+    #[arg(long)]
+    flat: bool,
+    #[arg(long, default_value_t = 6)]
+    concurrency: usize,
+    #[arg(long)]
+    skip_existing: bool,
+    #[arg(long, default_value_t = 30)]
+    http_timeout: u64,
 }
 
 #[derive(Args)]
@@ -103,6 +229,19 @@ enum Database {
 
 impl Cli {
     pub fn run(&self) -> Result<()> {
+        if let Command::Emoji(Emoji::Export(options)) = &self.command {
+            if let Some(path) = &options.urls_file {
+                let root = match &self.wechat_data_dir {
+                    Some(path) => path.clone(),
+                    None => {
+                        let home = home()?;
+                        platform::default_data_root(&home)
+                            .unwrap_or_else(|_| home.join("Documents/xwechat_files"))
+                    }
+                };
+                return self.export_emoji(&root, options, emoji::file_urls(path)?);
+            }
+        }
         let root = data_root(self.wechat_data_dir.as_deref())?;
         let mut accounts = accounts::discover(&root)?;
         if let Some(wxid) = &self.wxid {
@@ -146,8 +285,97 @@ impl Cli {
         let dbs = account.scan()?;
         let (data, cache_dir) = platform::storage(&home()?);
         let store = Store::load(&data, &account.wxid)?;
+        let sources = Databases {
+            root: &root,
+            cache: &cache_dir,
+            wxid: &account.wxid,
+            dbs: &dbs,
+            store: &store,
+        };
         match &self.command {
             Command::Accounts => unreachable!(),
+            Command::Contacts(cmd) => {
+                let book = sources.read(contact::DB, ContactBook::load)?;
+                let fields = &[
+                    "username",
+                    "display_name",
+                    "remark",
+                    "nick_name",
+                    "alias",
+                    "kind",
+                    "is_group",
+                    "member_count",
+                ];
+                match cmd {
+                    Contacts::List {
+                        kind,
+                        limit,
+                        offset,
+                    } => self.print_rows(&book.list(kind, *limit, *offset), fields),
+                    Contacts::Search { query, limit } => {
+                        self.print_rows(&book.search(query, *limit), fields)
+                    }
+                    Contacts::Members { chat } => {
+                        let room = book.resolve_chat(chat)?.context("未找到群聊")?;
+                        self.print_rows(&book.group_members(&room.username)?, fields)
+                    }
+                }
+            }
+            Command::Sessions(Sessions::List {
+                limit,
+                offset,
+                include_hidden,
+            }) => {
+                let book = contact_book_or_empty(&sources);
+                let rows = sources.read("session/session.db", |db| {
+                    session::list(db, &book, *include_hidden, *limit, *offset)
+                })?;
+                self.print_rows(
+                    &rows,
+                    &[
+                        "username",
+                        "display_name",
+                        "kind",
+                        "unread_count",
+                        "is_hidden",
+                        "summary",
+                        "last_timestamp",
+                        "sort_timestamp",
+                    ],
+                )
+            }
+            Command::Messages(cmd) => self.messages(&sources, cmd),
+            Command::Emoji(Emoji::Urls { out, print }) => {
+                let urls = sources.read(emoji::DB, emoji::urls)?;
+                if let Some(path) = out {
+                    domain::write_export(&root, path, |file| {
+                        for url in &urls {
+                            writeln!(file, "{url}")?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                if self.json {
+                    self.print(
+                        &urls
+                            .iter()
+                            .map(|url| json!({"url":url}))
+                            .collect::<Vec<_>>(),
+                        &["url"],
+                    )
+                } else if *print || out.is_none() {
+                    let mut w = io::stdout().lock();
+                    for url in urls {
+                        writeln!(w, "{url}")?;
+                    }
+                    Ok(())
+                } else {
+                    self.print(&[json!({"out":out,"count":urls.len()})], &["out", "count"])
+                }
+            }
+            Command::Emoji(Emoji::Export(options)) => {
+                self.export_emoji(&root, options, sources.read(emoji::DB, emoji::urls)?)
+            }
             Command::Keys(Keys::Status(filter)) | Command::Db(Database::List(filter)) => {
                 let list = matches!(self.command, Command::Db(_));
                 let mut rows = Vec::new();
@@ -288,6 +516,128 @@ impl Cli {
         }
     }
 
+    fn messages(&self, dbs: &Databases<'_>, cmd: &Messages) -> Result<()> {
+        let (chat, range, limit, offset, desc, keyword) = match cmd {
+            Messages::List {
+                chat,
+                range,
+                limit,
+                offset,
+                desc,
+            } => (Some(chat), range, (*limit).min(500), *offset, *desc, None),
+            Messages::Search {
+                keyword,
+                chat,
+                range,
+                limit,
+            } => (
+                chat.as_ref(),
+                range,
+                (*limit).min(500),
+                0,
+                true,
+                Some(keyword.to_lowercase()),
+            ),
+            Messages::Export {
+                chat,
+                range,
+                limit,
+                out,
+                ..
+            } => {
+                outside_source(dbs.root, out)?;
+                (
+                    Some(chat),
+                    range,
+                    limit.unwrap_or(usize::MAX),
+                    0,
+                    false,
+                    None,
+                )
+            }
+        };
+        let (since, until) = message::time_range(range.since.as_deref(), range.until.as_deref())?;
+        let book = contact_book_or_empty(dbs);
+        let username = chat
+            .map(|s| -> Result<&str> {
+                Ok(book.resolve_chat(s)?.map_or(s.as_str(), |c| &c.username))
+            })
+            .transpose()?;
+        let results = message::query(
+            dbs,
+            &book,
+            &message::Query {
+                chat: username,
+                since,
+                until,
+                limit,
+                offset,
+                desc,
+                raw: range.raw,
+                keyword,
+            },
+        )?;
+        if let Messages::Export {
+            chat, out, format, ..
+        } = cmd
+        {
+            message::export(dbs.root, out, format, chat, &results.messages)?;
+            self.print(&[json!({"out":out, "count":results.messages.len(), "skipped_shards":results.skipped_shards})], &["out","count","skipped_shards"])
+        } else if self.json {
+            let mut output = io::stdout().lock();
+            serde_json::to_writer(&mut output, &results)?;
+            writeln!(output)?;
+            Ok(())
+        } else {
+            let mut fields = vec![
+                "create_time",
+                "chat_username",
+                "chat_name",
+                "sender_username",
+                "sender_name",
+                "is_self",
+                "msg_type",
+                "content",
+            ];
+            if range.raw {
+                fields.push("raw");
+            }
+            self.print_rows(&results.messages, &fields)
+        }
+    }
+
+    fn export_emoji(&self, root: &Path, options: &EmojiExport, urls: Vec<String>) -> Result<()> {
+        let out = match &options.out_dir {
+            Some(path) => path.clone(),
+            None => home()?
+                .join("Downloads")
+                .join(format!("wxkit_emoji_{}", crate::core::paths::now())),
+        };
+        let counts = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(emoji::export(
+                root,
+                &out,
+                urls,
+                if options.flat { 0 } else { options.group_size },
+                options.skip_existing,
+                options.concurrency,
+                options.http_timeout,
+            ))?;
+        self.print(&[json!({"out_dir":out,"downloaded":counts.downloaded,"skipped":counts.skipped,"failed":counts.failed})], &["out_dir","downloaded","skipped","failed"])?;
+        ensure!(counts.failed == 0, "部分表情导出失败");
+        Ok(())
+    }
+
+    fn print_rows<T: Serialize>(&self, rows: &[T], columns: &[&str]) -> Result<()> {
+        let values = rows
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        self.print(&values, columns)
+    }
+
     fn print(&self, rows: &[Value], columns: &[&str]) -> Result<()> {
         let mut output = io::stdout().lock();
         if self.json {
@@ -356,8 +706,7 @@ fn import_keys(
 }
 
 fn schema(path: &Path) -> Result<Vec<Value>> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+    let db = domain::open_readonly(path)?;
     let mut tables =
         db.prepare("SELECT name FROM main.sqlite_schema WHERE type='table' ORDER BY name")?;
     let mut rows = Vec::new();
@@ -377,4 +726,13 @@ fn schema(path: &Path) -> Result<Vec<Value>> {
         rows.push(json!({"table":name, "columns":columns}));
     }
     Ok(rows)
+}
+
+fn contact_book_or_empty(sources: &Databases<'_>) -> ContactBook {
+    sources
+        .read(contact::DB, ContactBook::load)
+        .unwrap_or_else(|e| {
+            eprintln!("警告：通讯录不可读，使用会话标识：{e:#}");
+            ContactBook::default()
+        })
 }
