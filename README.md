@@ -9,6 +9,15 @@ cargo build --release
 cargo test
 ```
 
+## Agent Skills
+
+构建后将 `wxkit`（Windows 为 `wxkit.exe`）加入 PATH。在仓库根目录运行所需技能对应的安装命令，再向 Agent 提出下表中的请求。
+
+| 技能目录 | 用途与请求示例 | 安装命令 |
+| --- | --- | --- |
+| [wechat-chat-reader](skills/wechat-chat-reader/) | 只读查询会话、联系人、群成员和聊天记录，支持群摘要及 Markdown / JSONL 留档。例如“把项目群昨天的讨论整理成一段可发回群的摘要”。 | `npx skills add . --skill wechat-chat-reader` |
+| [wechat-emoji-export](skills/wechat-emoji-export/) | 提取收藏表情 URL，分组下载或从清单续传。例如“把收藏表情每 50 张放一个目录，准备导入飞书”。 | `npx skills add . --skill wechat-emoji-export` |
+
 ## 常用命令
 
 ```sh
