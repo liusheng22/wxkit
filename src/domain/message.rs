@@ -1,4 +1,4 @@
-use super::{contact::ContactBook, decode_wcdb_text, has_table, write_export, Databases};
+use super::{contact::ContactBook, decode_wcdb_text, write_export, Databases};
 use crate::core::accounts::Scope;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, Row};
@@ -93,7 +93,7 @@ fn element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     None
 }
 
-fn tag_text(xml: &str, tag: &str) -> Option<String> {
+pub(super) fn tag_text(xml: &str, tag: &str) -> Option<String> {
     let text = element(xml, tag)?;
     let value = if let Some(cdata) = text
         .strip_prefix("<![CDATA[")
@@ -211,28 +211,38 @@ struct Conversation<'a> {
     book: &'a ContactBook,
 }
 
+fn raw_body(row: &Row<'_>) -> rusqlite::Result<String> {
+    let raw = decode_wcdb_text(row.get_ref(6)?, row.get(8)?);
+    if raw.is_empty() {
+        Ok(decode_wcdb_text(row.get_ref(7)?, None))
+    } else {
+        Ok(raw)
+    }
+}
+
+fn packed_type(row: &Row<'_>) -> rusqlite::Result<(u32, u32)> {
+    let packed = row.get::<_, i64>(4)? as u64;
+    Ok((packed as u32, (packed >> 32) as u32))
+}
+
 impl Conversation<'_> {
-    fn message(&self, row: &Row<'_>, query: &Query<'_>) -> rusqlite::Result<Option<Message>> {
-        let packed = row.get::<_, i64>(4)? as u64;
-        let (base, sub) = (packed as u32, (packed >> 32) as u32);
-        let mut raw = decode_wcdb_text(row.get_ref(6)?, row.get(8)?);
-        if raw.is_empty() {
-            raw = decode_wcdb_text(row.get_ref(7)?, None);
-        }
+    fn sender(&self, row: &Row<'_>) -> rusqlite::Result<Option<&str>> {
         let id: Option<i64> = row.get(5)?;
-        let sender = id
+        Ok(id
             .and_then(|id| self.senders.get(&id))
             .map(String::as_str)
-            .filter(|s| !s.is_empty());
-        let (sender, body) = sender_body(&raw, sender, self.username.ends_with("@chatroom"));
-        let effective_sub = if base == 49 && sub == 0 {
-            element(body, "type")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0)
-        } else {
-            sub
-        };
-        let (msg_type, label) = classify(base, effective_sub);
+            .filter(|s| !s.is_empty()))
+    }
+
+    fn message(&self, row: &Row<'_>, query: &Query<'_>) -> rusqlite::Result<Option<Message>> {
+        let (base, sub) = packed_type(row)?;
+        let raw = raw_body(row)?;
+        let (sender, body) = sender_body(
+            &raw,
+            self.sender(row)?,
+            self.username.ends_with("@chatroom"),
+        );
+        let (msg_type, label) = body_type(base, sub, body);
         let content = summarize(base, body, label);
         if query.keyword.as_ref().is_some_and(|k| {
             !content.to_lowercase().contains(k) && !body.to_lowercase().contains(k)
@@ -256,6 +266,17 @@ impl Conversation<'_> {
             raw: query.raw.then_some(raw),
         }))
     }
+}
+
+fn body_type(base: u32, sub: u32, body: &str) -> (&'static str, &'static str) {
+    let sub = if base == 49 && sub == 0 {
+        element(body, "type")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    } else {
+        sub
+    };
+    classify(base, sub)
 }
 
 type Order = (i64, i64, i64, String, i64);
@@ -313,88 +334,137 @@ impl Window {
     }
 }
 
-fn scan_shard(
-    db: &Connection,
-    book: &ContactBook,
-    contact_names: &HashMap<String, &String>,
-    wxid: &str,
-    q: &Query<'_>,
-    capacity: usize,
-) -> Result<Window> {
-    let mut window = Window::default();
-    let tables = if let Some(username) = q.chat {
-        let table = table_name(username);
-        if !has_table(db, &table)? {
-            return Ok(window);
-        }
-        vec![table]
-    } else {
-        db.prepare("SELECT name FROM main.sqlite_schema WHERE type='table' AND name GLOB 'Msg_*' ORDER BY name")?
-            .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?
-    };
-    if tables.is_empty() || capacity == 0 {
-        return Ok(window);
-    }
-    let senders = db
-        .prepare("SELECT rowid, user_name FROM Name2Id WHERE user_name IS NOT NULL")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<HashMap<i64, String>>>()?;
-    let mut names = HashMap::new();
-    if q.chat.is_none() {
-        names.extend(senders.values().map(|s| (table_name(s), s)));
-    }
-    for table in tables {
-        let Some(hash) = table.strip_prefix("Msg_") else {
-            continue;
+pub(super) struct Shard<'a> {
+    db: &'a Connection,
+    book: &'a ContactBook,
+    wxid: &'a str,
+    senders: HashMap<i64, String>,
+    tables: BTreeMap<String, String>,
+}
+
+pub(super) struct Sample<'a> {
+    pub username: &'a str,
+    pub sender: Option<&'a str>,
+    pub is_self: bool,
+    pub server_id: i64,
+    pub create_time: i64,
+    pub msg_type: &'static str,
+}
+
+impl Shard<'_> {
+    fn scan_rows(
+        &self,
+        chat: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        ordered: bool,
+        mut visit: impl FnMut(&Conversation<'_>, &Row<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        let order = if ordered {
+            "ORDER BY create_time DESC, 3 DESC, local_id DESC, 2 DESC"
+        } else {
+            ""
         };
-        if hash.len() != 32 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let username = q
-            .chat
-            .or_else(|| {
-                names
-                    .get(&table)
-                    .or_else(|| contact_names.get(&table))
-                    .map(|s| s.as_str())
-            })
-            .unwrap_or(&table);
-        let chat = Conversation {
-            username,
-            name: book.get(username).map_or(username, |c| &c.display_name),
-            wxid,
-            senders: &senders,
-            book,
-        };
-        let mut stmt = db.prepare(&format!("SELECT local_id, coalesce(server_id,0), coalesce(sort_seq,0), create_time, local_type,
-            real_sender_id, message_content, compress_content, WCDB_CT_message_content FROM {table}
-            WHERE create_time BETWEEN ?1 AND ?2 ORDER BY create_time DESC, 3 DESC, local_id DESC, 2 DESC"))?;
-        let mut rows = stmt.query(params![
-            q.since.unwrap_or(i64::MIN),
-            q.until.unwrap_or(i64::MAX)
-        ])?;
-        while let Some(row) = rows.next()? {
-            if window.rows.len() == capacity {
-                let min = window.rows.first_key_value().unwrap().0;
-                if (row.get(3)?, row.get(2)?, row.get(0)?) < (min.0, min.1, min.2) {
+        let mut read = |table: &str, username: &str| -> Result<()> {
+            let chat = Conversation {
+                username,
+                name: self.book.name(username),
+                wxid: self.wxid,
+                senders: &self.senders,
+                book: self.book,
+            };
+            let table = table.replace('"', "\"\"");
+            let mut stmt = self.db.prepare(&format!("SELECT local_id, coalesce(server_id,0), coalesce(sort_seq,0), create_time, local_type,
+                real_sender_id, message_content, compress_content, WCDB_CT_message_content FROM \"{table}\"
+                WHERE create_time BETWEEN ?1 AND ?2 {order}"))?;
+            let mut rows = stmt.query(params![
+                since.unwrap_or(i64::MIN),
+                until.unwrap_or(i64::MAX)
+            ])?;
+            while let Some(row) = rows.next()? {
+                if !visit(&chat, row)? {
                     break;
                 }
             }
-            if let Some(msg) = chat.message(row, q)? {
-                window.insert(msg, capacity);
+            Ok(())
+        };
+        if let Some(username) = chat {
+            let table = table_name(username);
+            if self.tables.contains_key(&table) {
+                read(&table, username)?;
+            }
+        } else {
+            for (table, username) in &self.tables {
+                // 旧版消息搜索仅查询按用户名哈希命名的表；统计扫描全部 Msg_* 表。
+                if ordered
+                    && !table
+                        .strip_prefix("Msg_")
+                        .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    continue;
+                }
+                read(table, username)?;
             }
         }
+        Ok(())
     }
-    Ok(window)
+
+    pub(super) fn samples(
+        &self,
+        chat: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        mut count: impl FnMut(Sample<'_>),
+    ) -> Result<()> {
+        self.scan_rows(chat, since, until, false, |chat, row| {
+            let (base, sub) = packed_type(row)?;
+            let sender = chat.sender(row)?;
+            let group = chat.username.ends_with("@chatroom");
+            // 仅当 XML 决定子类型、或需要群消息前缀补全发送者时解压正文。
+            let raw = if (base == 49 && sub == 0) || (group && sender.is_none()) {
+                raw_body(row)?
+            } else {
+                String::new()
+            };
+            let (sender, body) = sender_body(&raw, sender, group);
+            count(Sample {
+                username: chat.username,
+                sender,
+                is_self: sender.is_some_and(|s| is_self(chat.wxid, s)),
+                server_id: row.get(1)?,
+                create_time: row.get(3)?,
+                msg_type: body_type(base, sub, body).0,
+            });
+            Ok(true)
+        })
+    }
+
+    fn window(&self, q: &Query<'_>) -> Result<Window> {
+        let capacity = q.offset.saturating_add(q.limit);
+        let mut window = Window::default();
+        if capacity != 0 {
+            self.scan_rows(q.chat, q.since, q.until, true, |chat, row| {
+                if window.rows.len() == capacity {
+                    let min = window.rows.first_key_value().unwrap().0;
+                    if (row.get(3)?, row.get(2)?, row.get(0)?) < (min.0, min.1, min.2) {
+                        return Ok(false);
+                    }
+                }
+                if let Some(msg) = chat.message(row, q)? {
+                    window.insert(msg, capacity);
+                }
+                Ok(true)
+            })?;
+        }
+        Ok(window)
+    }
 }
 
-#[derive(Serialize)]
-pub struct Results {
-    pub messages: Vec<Message>,
-    pub skipped_shards: Vec<String>,
-}
-
-pub fn query(dbs: &Databases<'_>, book: &ContactBook, q: &Query<'_>) -> Result<Results> {
+pub(super) fn visit_shards(
+    dbs: &Databases<'_>,
+    book: &ContactBook,
+    mut visit: impl FnMut(&Shard<'_>) -> Result<()>,
+) -> Result<Vec<String>> {
     let mut shards: Vec<_> = dbs
         .dbs
         .iter()
@@ -409,44 +479,110 @@ pub fn query(dbs: &Databases<'_>, book: &ContactBook, q: &Query<'_>) -> Result<R
             .trim_start_matches('0');
         std::cmp::Reverse((n.len(), n))
     });
-    let contact_names = if q.chat.is_none() {
-        book.usernames().map(|s| (table_name(s), s)).collect()
-    } else {
-        HashMap::new()
-    };
-    let capacity = q.offset.saturating_add(q.limit);
-    let mut window = Window::default();
+    let contact_names: HashMap<_, _> = book.usernames().map(|s| (table_name(s), s)).collect();
     let mut readable = 0;
-    let mut skipped_shards = Vec::new();
+    let mut skipped = Vec::new();
     for shard in shards {
-        match dbs.read(&shard.rel_path, |db| {
-            scan_shard(db, book, &contact_names, dbs.wxid, q, capacity)
-        }) {
-            Ok(local) => {
-                readable += 1;
-                for msg in local.rows.into_values() {
-                    window.insert(msg, capacity);
-                }
+        let result = dbs.read(&shard.rel_path, |db| {
+            let tables = db
+                .prepare(
+                    "SELECT name FROM main.sqlite_schema WHERE type='table' AND name GLOB 'Msg_*'",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            let mut senders = HashMap::new();
+            if !tables.is_empty() {
+                senders = db
+                    .prepare("SELECT rowid, user_name FROM Name2Id WHERE user_name IS NOT NULL")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<HashMap<i64, String>>>()?;
             }
+            let names: HashMap<_, _> = senders.values().map(|s| (table_name(s), s)).collect();
+            let tables = tables
+                .into_iter()
+                .map(|t| {
+                    let username = names
+                        .get(&t)
+                        .or_else(|| contact_names.get(&t))
+                        .copied()
+                        .unwrap_or(&t)
+                        .clone();
+                    (t, username)
+                })
+                .collect();
+            visit(&Shard {
+                db,
+                book,
+                wxid: dbs.wxid,
+                senders,
+                tables,
+            })
+        });
+        match result {
+            Ok(()) => readable += 1,
             Err(e) => {
                 eprintln!("警告：跳过分片 {}：{e:#}", shard.rel_path);
-                skipped_shards.push(shard.rel_path.clone());
+                skipped.push(shard.rel_path.clone());
             }
         }
     }
     ensure!(readable > 0, "没有可读的消息分片");
-    let mut messages: Vec<_> = window
-        .rows
-        .into_values()
-        .rev()
-        .skip(q.offset)
-        .take(q.limit)
+    Ok(skipped)
+}
+
+#[derive(Serialize)]
+pub struct Results {
+    pub messages: Vec<Message>,
+    pub skipped_shards: Vec<String>,
+}
+
+pub(super) fn query_many(
+    dbs: &Databases<'_>,
+    book: &ContactBook,
+    queries: &[Query<'_>],
+) -> Result<(Vec<Vec<Message>>, Vec<String>)> {
+    let mut windows: Vec<_> = queries.iter().map(|_| Window::default()).collect();
+    let skipped = if queries.is_empty() {
+        Vec::new()
+    } else {
+        visit_shards(dbs, book, |shard| {
+            // 整个分片读取成功后才合并，避免损坏的分片留下部分结果。
+            let local: Vec<_> = queries
+                .iter()
+                .map(|q| shard.window(q))
+                .collect::<Result<_>>()?;
+            for ((window, q), batch) in windows.iter_mut().zip(queries).zip(local) {
+                for msg in batch.rows.into_values() {
+                    window.insert(msg, q.offset.saturating_add(q.limit));
+                }
+            }
+            Ok(())
+        })?
+    };
+    let batches = windows
+        .into_iter()
+        .zip(queries)
+        .map(|(w, q)| {
+            let mut rows: Vec<_> = w
+                .rows
+                .into_values()
+                .rev()
+                .skip(q.offset)
+                .take(q.limit)
+                .collect();
+            if !q.desc {
+                rows.reverse();
+            }
+            rows
+        })
         .collect();
-    if !q.desc {
-        messages.reverse();
-    }
+    Ok((batches, skipped))
+}
+
+pub fn query(dbs: &Databases<'_>, book: &ContactBook, q: &Query<'_>) -> Result<Results> {
+    let (mut batches, skipped_shards) = query_many(dbs, book, std::slice::from_ref(q))?;
     Ok(Results {
-        messages,
+        messages: batches.pop().unwrap(),
         skipped_shards,
     })
 }

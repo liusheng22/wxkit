@@ -107,10 +107,50 @@ wxkit emoji export --urls-file ./emoji-urls.txt --out-dir ./表情 --flat --conc
 
 地址按收藏面板顺序提取，无可用收藏时依次尝试自定义顺序表与非商店表。每个 MD5 选一个 HTTPS 地址，优先微信下载 CDN。下载默认保存到 `~/Downloads/wxkit_emoji_<timestamp>`，按列表位置编号，每 50 张一组。`--group-size` 调整分组大小，`--flat` 或 `--group-size 0` 平铺文件。`--skip-existing` 跳过同位置已有的图片，适用于同一份地址列表续传。默认并发 6，每次 HTTP 请求超时 30 秒。
 
+## v0.2.0 新增命令
+
+### 联系人标签与群公告
+
+```sh
+wxkit contacts labels --json
+wxkit contacts list --label 同事
+wxkit contacts list --label 5 --kind person
+wxkit contacts announcement --chat 项目群 --json
+wxkit contacts announcement --limit 10
+```
+
+`labels` 按标签顺序列出 ID、名称和联系人数，保留人数为零的标签。`--label` 接受完整 ID 或完整名称，名称匹配忽略大小写。指定群时，公告结果包含正文、编辑者和发布时间。省略 `--chat` 时按发布时间从新到旧列出有公告的群，默认 50 个。
+
+### 未读摘要、增量消息与统计
+
+```sh
+wxkit unread --limit 20 --messages-per-chat 5 --json
+wxkit new-messages --hours 24 --limit-chats 30 --messages-per-chat 20 --json
+wxkit new-messages --since 2026-12-01T08:00:00+08:00 --include-hidden --raw
+wxkit stats --since 2026-11-01 --until 2026-11-30 --top 10 --json
+wxkit stats --chat 项目群 --top 5 --json
+```
+
+- `unread` 按会话排序时间、最后消息时间降序取最近会话。默认取 20 个，每个最多展示 5 条未读对应的最近消息，上限分别为 100 和 20。总会话数和未读消息总数涵盖所有符合可见性条件的未读会话。
+- `new-messages` 默认查询最近 24 小时，显式 `--since` 优先生效。默认取最近活跃的 30 个会话，每个取最近 20 条范围内的消息，两项上限均为 100。会话内按时间正序展示，合计数对应本次返回的会话与消息。两种查询均可用 `--include-hidden` 包含折叠会话，用 `--raw` 附带原文。
+- `stats` 返回收发数、消息类型和 UTC 0 至 23 时的计数。全局模式按消息数列出活跃会话，指定会话时按发言数列出发送者。`--top` 默认 10，上限 100。跨分片相同的非零 `server_id` 只计一次，零值逐条计数。部分分片不可读时，以上命令均在 `skipped_shards` 中列出其路径。
+
+### 微信收藏夹
+
+```sh
+wxkit favorites list --kind article --since 2026-11-01 --limit 30 --offset 0 --json
+wxkit favorites search 发票 --limit 10 --raw --json
+wxkit favorites export --format md --out ./收藏.md
+wxkit favorites export --format jsonl --out ./收藏.jsonl --until 2026-11-30 --limit 100 --raw
+```
+
+列表与搜索默认返回最近 30 项。搜索忽略大小写，匹配标题、摘要、网址、来源、发送者、会话名和标签。列表和导出支持 `all`、`text`、`image`、`voice`、`video`、`link`、`article`、`file`、`location`、`other` 类型过滤。收藏按更新时间降序排列，导出默认写入范围内全部匹配项。`--raw` 附带解码后的 XML 原文，输出路径须位于微信数据目录外。若收藏库缺少有效密钥，运行 `wxkit keys sync --scope favorite` 并在微信中打开一次“收藏”页面。
+
 ## Scope 与参数说明
 
 - `--scope chat`：`contact/contact.db`、`session/session.db` 以及数字分片 `message/message_<N>.db`（自动排除 `message_fts.db`、`message_resource.db` 与 `biz_message_*.db`）。
 - `--scope emoji`：`emoticon/emoticon.db`。
+- `--scope favorite` 匹配 `favorite/favorite.db`。账号清单中 `favorite/` 下的库归入 `favorite` 分类。
 - `--scope all`：`db_storage/` 下全部数据库。
 - `--db <rel_path>`：显式指定单个数据库，优先于 `--scope`。
 - `--wechat-data-dir` / `--wechat-bin`（别名 `--wechat-app`）/ `--wxid` / `--no-interactive` / `--json`。

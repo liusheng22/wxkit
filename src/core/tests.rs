@@ -194,6 +194,10 @@ fn account_scan_and_scope() -> Result<()> {
     ] {
         put(root, rel, &plain_image(1))?;
     }
+    let encrypted = encrypt(&plain_image(1), [5; 16], KeyMode::Raw);
+    for rel in ["favorite/favorite.db", "favorite/extra.db"] {
+        put(root, rel, &encrypted)?;
+    }
     put(root, "small.db", &[0; 40])?;
     put(root, "nested/sub/extra.db", &[4; 4096])?;
     put(root, "contact/contact.db-wal", &[1; 100])?;
@@ -202,7 +206,11 @@ fn account_scan_and_scope() -> Result<()> {
     let accounts = accounts::discover(root)?;
     assert_eq!(accounts.len(), 1);
     let dbs = accounts[0].scan()?;
-    assert_eq!(dbs.len(), 10);
+    assert_eq!(dbs.len(), 12);
+    let favorites = accounts::select(&dbs, Scope::Favorite, None)?;
+    assert_eq!(favorites.len(), 1);
+    assert_eq!(favorites[0].rel_path, "favorite/favorite.db");
+    assert_eq!(dbs.iter().filter(|db| db.category == "favorite").count(), 2);
     let chat: Vec<&str> = accounts::select(&dbs, Scope::Chat, None)?
         .into_iter()
         .map(|d| d.rel_path.as_str())

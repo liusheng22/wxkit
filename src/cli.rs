@@ -9,7 +9,7 @@ use crate::{
     domain::{
         self,
         contact::{self, ContactBook},
-        emoji, message, session, Databases,
+        emoji, favorite, message, session, stats, Databases,
     },
     platform,
 };
@@ -66,6 +66,46 @@ enum Command {
     /// 查询、搜索和导出聊天记录
     #[command(subcommand)]
     Messages(Messages),
+    /// 汇总未读会话及最近消息
+    Unread {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 5)]
+        messages_per_chat: usize,
+        #[arg(long)]
+        include_hidden: bool,
+        #[arg(long)]
+        raw: bool,
+    },
+    /// 按时间查询跨会话的新消息
+    NewMessages {
+        #[arg(long, allow_hyphen_values = true)]
+        since: Option<String>,
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+        #[arg(long, default_value_t = 30)]
+        limit_chats: usize,
+        #[arg(long, default_value_t = 20)]
+        messages_per_chat: usize,
+        #[arg(long)]
+        include_hidden: bool,
+        #[arg(long)]
+        raw: bool,
+    },
+    /// 统计会话、发送者、消息类型和 UTC 小时分布
+    Stats {
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        since: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        until: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+    },
+    /// 查询、搜索或导出微信收藏夹
+    #[command(subcommand)]
+    Favorites(Favorites),
     /// 提取表情地址或下载图片
     #[command(subcommand)]
     Emoji(Emoji),
@@ -73,9 +113,18 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Contacts {
+    Labels,
+    Announcement {
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     List {
         #[arg(long, default_value="all", value_parser=["all","person","group","official"])]
         kind: String,
+        #[arg(long)]
+        label: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
         #[arg(long, default_value_t = 0)]
@@ -112,6 +161,43 @@ struct MessageRange {
     until: Option<String>,
     #[arg(long)]
     raw: bool,
+}
+
+#[derive(Args)]
+struct FavoriteFilter {
+    #[arg(long, default_value="all", value_parser=["all","text","image","voice","video","link","article","file","location","other"])]
+    kind: String,
+    #[command(flatten)]
+    range: MessageRange,
+}
+
+#[derive(Subcommand)]
+enum Favorites {
+    List {
+        #[command(flatten)]
+        filter: FavoriteFilter,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    Search {
+        keyword: String,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long)]
+        raw: bool,
+    },
+    Export {
+        #[command(flatten)]
+        filter: FavoriteFilter,
+        #[arg(long, value_parser=["md","jsonl"])]
+        format: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -252,11 +338,12 @@ impl Cli {
             let mut rows = Vec::new();
             for account in accounts {
                 let dbs = account.scan()?;
-                let mut counts: BTreeMap<_, usize> =
-                    ["contact", "session", "message", "emoticon", "other"]
-                        .into_iter()
-                        .map(|c| (c, 0))
-                        .collect();
+                let mut counts: BTreeMap<_, usize> = [
+                    "contact", "session", "message", "emoticon", "favorite", "other",
+                ]
+                .into_iter()
+                .map(|c| (c, 0))
+                .collect();
                 for db in &dbs {
                     *counts.get_mut(db.category).unwrap() += 1;
                 }
@@ -294,8 +381,8 @@ impl Cli {
         };
         match &self.command {
             Command::Accounts => unreachable!(),
-            Command::Contacts(cmd) => {
-                let book = sources.read(contact::DB, ContactBook::load)?;
+            Command::Contacts(cmd) => sources.read(contact::DB, |db| {
+                let book = ContactBook::load(db)?;
                 let fields = &[
                     "username",
                     "display_name",
@@ -305,13 +392,39 @@ impl Cli {
                     "kind",
                     "is_group",
                     "member_count",
+                    "labels",
                 ];
                 match cmd {
                     Contacts::List {
                         kind,
+                        label,
                         limit,
                         offset,
-                    } => self.print_rows(&book.list(kind, *limit, *offset), fields),
+                    } => {
+                        self.print_rows(&book.list(kind, label.as_deref(), *limit, *offset), fields)
+                    }
+                    Contacts::Labels => self.print_rows(
+                        &book.labels(),
+                        &["label_id", "name", "sort_order", "contact_count"],
+                    ),
+                    Contacts::Announcement { chat, limit } => {
+                        let mut rows = contact::announcements(db, &book, chat.as_deref(), *limit)?;
+                        if chat.is_some() {
+                            self.print_object(&rows.pop().context("未找到该群的公告记录")?)
+                        } else {
+                            self.print_rows(
+                                &rows,
+                                &[
+                                    "username",
+                                    "display_name",
+                                    "announcement",
+                                    "editor_username",
+                                    "editor_name",
+                                    "publish_time",
+                                ],
+                            )
+                        }
+                    }
                     Contacts::Search { query, limit } => {
                         self.print_rows(&book.search(query, *limit), fields)
                     }
@@ -320,7 +433,7 @@ impl Cli {
                         self.print_rows(&book.group_members(&room.username)?, fields)
                     }
                 }
-            }
+            }),
             Command::Sessions(Sessions::List {
                 limit,
                 offset,
@@ -345,6 +458,60 @@ impl Cli {
                 )
             }
             Command::Messages(cmd) => self.messages(&sources, cmd),
+            Command::Unread {
+                limit,
+                messages_per_chat,
+                include_hidden,
+                raw,
+            } => self.print_object(&session::feed(
+                &sources,
+                &contact_book_or_empty(&sources),
+                session::Feed::Unread,
+                *include_hidden,
+                *limit,
+                *messages_per_chat,
+                *raw,
+            )?),
+            Command::NewMessages {
+                since,
+                hours,
+                limit_chats,
+                messages_per_chat,
+                include_hidden,
+                raw,
+            } => {
+                let (since, _) = message::time_range(since.as_deref(), None)?;
+                let since = since.unwrap_or_else(|| {
+                    let seconds = i128::from(crate::core::paths::now()) - i128::from(*hours) * 3600;
+                    i64::try_from(seconds).unwrap_or(i64::MIN)
+                });
+                self.print_object(&session::feed(
+                    &sources,
+                    &contact_book_or_empty(&sources),
+                    session::Feed::Since(since),
+                    *include_hidden,
+                    *limit_chats,
+                    *messages_per_chat,
+                    *raw,
+                )?)
+            }
+            Command::Stats {
+                chat,
+                since,
+                until,
+                top,
+            } => {
+                let (since, until) = message::time_range(since.as_deref(), until.as_deref())?;
+                self.print_object(&stats::query(
+                    &sources,
+                    &contact_book_or_empty(&sources),
+                    chat.as_deref(),
+                    since,
+                    until,
+                    *top,
+                )?)
+            }
+            Command::Favorites(cmd) => self.favorites(&sources, cmd),
             Command::Emoji(Emoji::Urls { out, print }) => {
                 let urls = sources.read(emoji::DB, emoji::urls)?;
                 if let Some(path) = out {
@@ -604,6 +771,86 @@ impl Cli {
             }
             self.print_rows(&results.messages, &fields)
         }
+    }
+
+    fn favorites(&self, dbs: &Databases<'_>, cmd: &Favorites) -> Result<()> {
+        let (filter, keyword, limit, offset, raw) = match cmd {
+            Favorites::List {
+                filter,
+                limit,
+                offset,
+            } => (Some(filter), None, *limit, *offset, filter.range.raw),
+            Favorites::Search {
+                keyword,
+                limit,
+                raw,
+            } => (None, Some(keyword.to_lowercase()), *limit, 0, *raw),
+            Favorites::Export {
+                filter, limit, out, ..
+            } => {
+                outside_source(dbs.root, out)?;
+                (
+                    Some(filter),
+                    None,
+                    limit.unwrap_or(usize::MAX),
+                    0,
+                    filter.range.raw,
+                )
+            }
+        };
+        let (since, until) = message::time_range(
+            filter.and_then(|f| f.range.since.as_deref()),
+            filter.and_then(|f| f.range.until.as_deref()),
+        )?;
+        let q = favorite::Query {
+            kind: filter.map_or("all", |f| f.kind.as_str()),
+            keyword,
+            since,
+            until,
+            limit,
+            offset,
+            raw,
+        };
+        let book = contact_book_or_empty(dbs);
+        if let Favorites::Export { out, format, .. } = cmd {
+            let count = favorite::export(dbs, &book, &q, format, out)?;
+            self.print(&[json!({"out":out,"count":count})], &["out", "count"])
+        } else {
+            let mut rows = Vec::new();
+            favorite::visit(dbs, &book, &q, |item| {
+                rows.push(serde_json::to_value(item)?);
+                Ok(())
+            })?;
+            let mut fields = vec![
+                "local_id",
+                "fav_type",
+                "type_code",
+                "update_time",
+                "from_username",
+                "from_name",
+                "chat_name",
+                "title",
+                "summary",
+                "url",
+                "source_name",
+                "tags",
+            ];
+            if raw {
+                fields.push("raw_xml");
+            }
+            self.print(&rows, &fields)
+        }
+    }
+
+    fn print_object(&self, object: &impl Serialize) -> Result<()> {
+        let mut output = io::stdout().lock();
+        if self.json {
+            serde_json::to_writer(&mut output, object)?;
+        } else {
+            serde_json::to_writer_pretty(&mut output, object)?;
+        }
+        writeln!(output)?;
+        Ok(())
     }
 
     fn export_emoji(&self, root: &Path, options: &EmojiExport, urls: Vec<String>) -> Result<()> {

@@ -40,6 +40,7 @@ pub enum Scope {
     All,
     Chat,
     Emoji,
+    Favorite,
 }
 
 impl Scope {
@@ -47,6 +48,7 @@ impl Scope {
         match self {
             Self::All => true,
             Self::Emoji => rel == "emoticon/emoticon.db",
+            Self::Favorite => rel == "favorite/favorite.db",
             Self::Chat => {
                 matches!(rel, "contact/contact.db" | "session/session.db")
                     || rel
@@ -117,6 +119,7 @@ impl Account {
                     Some("session") => "session",
                     Some("message") => "message",
                     Some("emoticon") => "emoticon",
+                    Some("favorite") => "favorite",
                     _ => "other",
                 };
                 let mut header = [0; 16];

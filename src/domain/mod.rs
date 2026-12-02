@@ -1,7 +1,9 @@
 pub mod contact;
 pub mod emoji;
+pub mod favorite;
 pub mod message;
 pub mod session;
+pub mod stats;
 
 use crate::core::{accounts::Db, cache, keystore::Store, paths::outside_source};
 use anyhow::{Context, Result};
@@ -18,19 +20,23 @@ pub struct Databases<'a> {
 
 impl Databases<'_> {
     pub fn read<T>(&self, rel: &str, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let snap = self.snapshot(rel)?;
+        query(&open_readonly(&snap.path)?)
+    }
+
+    fn snapshot(&self, rel: &str) -> Result<cache::Snapshot> {
         let db = self
             .dbs
             .iter()
             .find(|db| db.rel_path == rel)
             .with_context(|| format!("未找到 {rel}"))?;
-        let snap = cache::snapshot(
+        cache::snapshot(
             self.root,
             self.cache,
             self.wxid,
             db,
             self.store.keys.get(rel),
-        )?;
-        query(&open_readonly(&snap.path)?)
+        )
     }
 }
 

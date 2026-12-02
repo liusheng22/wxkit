@@ -1,4 +1,6 @@
 use super::{args, json, run};
+#[path = "tier1.rs"]
+mod tier1;
 use aes::Aes256;
 use anyhow::Result;
 use cbc::cipher::{block_padding::NoPadding, BlockEncryptMut, KeyIvInit};
