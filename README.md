@@ -1,6 +1,34 @@
 # wxkit
 
+[![CI](https://github.com/liusheng22/wxkit/actions/workflows/ci.yml/badge.svg)](https://github.com/liusheng22/wxkit/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/liusheng22/wxkit)](https://github.com/liusheng22/wxkit/releases)
+
 微信 4.x 跨平台本地只读数据引擎 CLI（macOS / Windows / Linux）。单文件纯 Rust 二进制，零 Python 与外部 SQLCipher 依赖，支持多库密钥增量管理、纯 Rust SQLCipher 4 解密、事务级 WAL 合并、表结构查看与明文快照导出。
+
+## 安装
+
+### 一键安装（推荐）
+
+macOS / Linux：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liusheng22/wxkit/main/scripts/install-wxkit.sh | bash
+```
+
+Windows（cmd，需 Windows 10 1803+）：
+
+```cmd
+curl -fsSL https://raw.githubusercontent.com/liusheng22/wxkit/main/scripts/install-wxkit.cmd -o "%TEMP%\install-wxkit.cmd" && "%TEMP%\install-wxkit.cmd"
+```
+
+### Homebrew（macOS，需先配置 Tap）
+
+```bash
+brew tap liusheng22/wxkit
+brew install wxkit
+```
+
+### 源码构建
 
 构建需要 Rust 1.89+；macOS 额外需要 Xcode Command Line Tools（用于 `build.rs` 编译内嵌多库抓 key 动态库）。
 
@@ -9,14 +37,13 @@ cargo build --release
 cargo test
 ```
 
-## Agent Skills
+## Agent Skill
 
-构建后将 `wxkit`（Windows 为 `wxkit.exe`）加入 PATH。在仓库根目录运行所需技能对应的安装命令，再向 Agent 提出下表中的请求。
+配套 Agent Skill 统一维护在 [liusheng22/skills](https://github.com/liusheng22/skills/tree/main/skills/wxkit)，覆盖聊天记录查询、群聊防折叠摘要、联系人/群成员检索以及收藏表情分组导出：
 
-| 技能目录 | 用途与请求示例 | 安装命令 |
-| --- | --- | --- |
-| [wechat-chat-reader](skills/wechat-chat-reader/) | 只读查询会话、联系人、群成员和聊天记录，支持群摘要及 Markdown / JSONL 留档。例如“把项目群昨天的讨论整理成一段可发回群的摘要”。 | `npx skills add . --skill wechat-chat-reader` |
-| [wechat-emoji-export](skills/wechat-emoji-export/) | 提取收藏表情 URL，分组下载或从清单续传。例如“把收藏表情每 50 张放一个目录，准备导入飞书”。 | `npx skills add . --skill wechat-emoji-export` |
+```sh
+npx skills add liusheng22/skills --skill wxkit
+```
 
 ## 常用命令
 

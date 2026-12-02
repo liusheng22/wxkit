@@ -1,0 +1,208 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  publish-macos:
+    permissions:
+      contents: write
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build macOS CLI (arm64 + x86_64)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          tar -czf wxkit-aarch64-apple-darwin.tar.gz -C target/aarch64-apple-darwin/release wxkit
+          tar -czf wxkit-x86_64-apple-darwin.tar.gz -C target/x86_64-apple-darwin/release wxkit
+          shasum -a 256 wxkit-aarch64-apple-darwin.tar.gz wxkit-x86_64-apple-darwin.tar.gz > wxkit-SHA256SUMS-macos.txt
+
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          cat > /tmp/release-notes.md <<'NOTES'
+          本版本发布 `wxkit` 三端单二进制 CLI：
+
+          - macOS (Apple Silicon): `wxkit-aarch64-apple-darwin.tar.gz`
+          - macOS (Intel): `wxkit-x86_64-apple-darwin.tar.gz`
+          - Linux (x86_64): `wxkit-x86_64-unknown-linux-gnu.tar.gz`
+          - Windows (x86_64, static CRT): `wxkit-x86_64-windows.zip`
+          - 安装脚本：`install-wxkit.sh` / `install-wxkit.cmd`
+
+          一键安装（macOS / Linux）：
+          ```bash
+          curl -fsSL https://raw.githubusercontent.com/liusheng22/wxkit/main/scripts/install-wxkit.sh | bash
+          ```
+
+          一键安装（Windows cmd）：
+          ```cmd
+          curl -fsSL https://raw.githubusercontent.com/liusheng22/wxkit/main/scripts/install-wxkit.cmd -o "%TEMP%\install-wxkit.cmd" && "%TEMP%\install-wxkit.cmd"
+          ```
+
+          配套 Agent Skill（统一维护在 `liusheng22/skills`）：
+          ```bash
+          npx skills add liusheng22/skills --skill wxkit
+          ```
+          NOTES
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" \
+              --title "wxkit ${TAG}" \
+              --notes-file /tmp/release-notes.md
+          fi
+
+      - name: Upload macOS release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release upload "$TAG" \
+            wxkit-aarch64-apple-darwin.tar.gz \
+            wxkit-x86_64-apple-darwin.tar.gz \
+            wxkit-SHA256SUMS-macos.txt \
+            scripts/install-wxkit.sh \
+            --clobber
+
+      - name: Publish Homebrew formula to tap repo
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ secrets.HOMEBREW_TAP_REPO }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" || -z "${HOMEBREW_TAP_REPO:-}" ]]; then
+            echo "Homebrew tap secrets are not configured, skip publishing formula."
+            exit 0
+          fi
+
+          TAG="${GITHUB_REF_NAME}"
+          REPO="${GITHUB_REPOSITORY}"
+          ARM_SHA="$(awk '/wxkit-aarch64-apple-darwin.tar.gz/{print $1}' wxkit-SHA256SUMS-macos.txt)"
+          X64_SHA="$(awk '/wxkit-x86_64-apple-darwin.tar.gz/{print $1}' wxkit-SHA256SUMS-macos.txt)"
+
+          if [[ -z "${ARM_SHA}" || -z "${X64_SHA}" ]]; then
+            echo "failed to parse checksums from wxkit-SHA256SUMS-macos.txt" >&2
+            exit 1
+          fi
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}" >/dev/null 2>&1 || true' EXIT
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" "${TMP_DIR}/tap"
+          mkdir -p "${TMP_DIR}/tap/Formula"
+          bash scripts/generate-homebrew-formula.sh "${TAG}" "${ARM_SHA}" "${X64_SHA}" "${REPO}" > "${TMP_DIR}/tap/Formula/wxkit.rb"
+
+          cd "${TMP_DIR}/tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [[ -z "$(git status --porcelain -- Formula/wxkit.rb)" ]]; then
+            echo "Homebrew formula unchanged, skip push."
+            exit 0
+          fi
+
+          git add Formula/wxkit.rb
+          git commit -m "wxkit ${TAG}"
+          git push origin HEAD
+
+  publish-linux:
+    needs: publish-macos
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build Linux CLI (x86_64)
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target x86_64-unknown-linux-gnu
+          tar -czf wxkit-x86_64-unknown-linux-gnu.tar.gz -C target/x86_64-unknown-linux-gnu/release wxkit
+          sha256sum wxkit-x86_64-unknown-linux-gnu.tar.gz > wxkit-SHA256SUMS-linux.txt
+
+      - name: Upload Linux release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release upload "$TAG" \
+            wxkit-x86_64-unknown-linux-gnu.tar.gz \
+            wxkit-SHA256SUMS-linux.txt \
+            --clobber
+
+  publish-windows:
+    needs: publish-macos
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        shell: bash
+        run: cargo test --locked
+
+      - name: Build Windows CLI (static CRT)
+        shell: bash
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Package Windows assets
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/wxkit.exe -DestinationPath wxkit-x86_64-windows.zip -Force
+          $hash = (Get-FileHash wxkit-x86_64-windows.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  wxkit-x86_64-windows.zip" | Out-File -Encoding ascii wxkit-SHA256SUMS-windows.txt
+
+      - name: Upload Windows release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release upload "$TAG" \
+            wxkit-x86_64-windows.zip \
+            wxkit-SHA256SUMS-windows.txt \
+            scripts/install-wxkit.cmd \
+            --clobber
