@@ -38,7 +38,7 @@ fn encrypt(plain: &[u8], salt: [u8; 16], mode: KeyMode) -> Vec<u8> {
     }
     let mac_key = pbkdf2_hmac_array::<Sha512, 32>(&data_key, &mac_salt, 2);
     let mut image = plain.to_vec();
-    for (index, page) in image.chunks_exact_mut(SIZE).enumerate() {
+    for (index, page) in image.as_chunks_mut::<SIZE>().0.iter_mut().enumerate() {
         let number = index as u32 + 1;
         let iv = [0xb3; 16];
         let start = if index == 0 {

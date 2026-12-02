@@ -4,6 +4,7 @@ use std::time::Duration;
 pub struct CaptureOptions<'a> {
     pub wechat_bin: &'a Path,
     pub wxid: &'a str,
+    #[cfg_attr(windows, allow(dead_code))]
     pub no_interactive: bool,
     pub timeout: Duration,
     pub log_file: &'a Path,

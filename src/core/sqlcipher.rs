@@ -114,7 +114,7 @@ pub fn decrypt_db_bytes(
         let (key, mode) = material.context("缺少此数据库的密钥")?;
         let cipher = PageCipher::new(key, source[..16].try_into().unwrap(), mode);
         let mut db = Vec::with_capacity(source.len());
-        for (index, image) in source.chunks_exact(PAGE_SIZE).enumerate() {
+        for (index, image) in source.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
             db.extend(cipher.decrypt_page_image(image, u32::try_from(index + 1)?)?);
         }
         wal::replay(&mut db, log, PAGE_SIZE, |n, image| {

@@ -65,7 +65,7 @@ impl Fixture {
         assert_eq!(bytes[20], 80);
         let salt_byte = self.originals.len() as u8 + 1;
         let mac_key = pbkdf2_hmac_array::<Sha512, 32>(&KEY, &[salt_byte ^ 0x3a; 16], 2);
-        for (i, page) in bytes.chunks_exact_mut(4096).enumerate() {
+        for (i, page) in bytes.as_chunks_mut::<4096>().0.iter_mut().enumerate() {
             let start = if i == 0 {
                 page[..16].fill(salt_byte);
                 16

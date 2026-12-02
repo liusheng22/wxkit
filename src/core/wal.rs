@@ -13,7 +13,7 @@ pub fn wal_checksum(data: &[u8], mut a: u32, mut b: u32, big: bool) -> (u32, u32
             u32::from_le_bytes(value)
         }
     };
-    for pair in data.chunks_exact(8) {
+    for pair in data.as_chunks::<8>().0 {
         a = a.wrapping_add(read(&pair[..4])).wrapping_add(b);
         b = b.wrapping_add(read(&pair[4..])).wrapping_add(a);
     }
