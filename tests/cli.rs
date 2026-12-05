@@ -1,6 +1,12 @@
 use anyhow::Result;
+#[path = "cli/clean.rs"]
+mod clean;
+#[path = "cli/fixture.rs"]
+pub mod fixture;
 #[path = "cli/phase2.rs"]
 mod phase2;
+#[path = "cli/storage.rs"]
+mod storage;
 use rusqlite::Connection;
 use serde_json::Value;
 use std::{

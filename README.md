@@ -146,9 +146,59 @@ wxkit favorites export --format jsonl --out ./收藏.jsonl --until 2026-11-30 --
 
 列表与搜索默认返回最近 30 项。搜索忽略大小写，匹配标题、摘要、网址、来源、发送者、会话名和标签。列表和导出支持 `all`、`text`、`image`、`voice`、`video`、`link`、`article`、`file`、`location`、`other` 类型过滤。收藏按更新时间降序排列，导出默认写入范围内全部匹配项。`--raw` 附带解码后的 XML 原文，输出路径须位于微信数据目录外。若收藏库缺少有效密钥，运行 `wxkit keys sync --scope favorite` 并在微信中打开一次“收藏”页面。
 
+## 存储盘点与清理（v0.3.0）
+
+微信数据目录动辄几十上百 GB。`storage` 只读盘点"每一 GB 在哪"，`clean` 以隔离区方式清理——**只移动、可完整还原**，永不触碰 `db_storage/` 与聊天记录。
+
+### 盘点（只读，不写微信目录）
+
+```sh
+wxkit storage summary --json               # 总量、分类、种类、去重与对账口径
+wxkit storage summary --media-only         # 不读任何数据库（完全无需密钥）
+wxkit storage chats --top 50 --json        # 每会话：媒体 + 消息库占用排行
+wxkit storage files --kind thumb --chat 张三 --before 2025-01-01 --json
+wxkit storage plan --json                  # 清理建议与预计释放
+```
+
+- `files/--kind` 取值：`thumb`（三类缩略图，可再生）、`img-hd`（高清副本，清后退回普通清晰度）、`img-orig`（图片原件，清后气泡变占位图）、`rec`（转发/合并内容媒体）、`video`（视频）、`cache`、`temp`、`migrate`、`business`；缺省=全部可清理组。
+- 图片与转发内容按 `msg/attach/<md5(用户名)>` 精确归因到会话；视频与聊天文件暂按时间/大小清理（归因映射见 `docs/media-mapping.md`）。
+- `--media-only` 不解密通讯录与消息库：attach 目录以 md5 前缀展示，完全无需密钥。
+
+### 清理（隔离式）
+
+```sh
+wxkit clean plan [--kind thumb] [--chat 张三] [--before 2025-01-01]   # 只读预览
+wxkit clean run --kind thumb,img-hd --execute --yes                  # 移入隔离区
+wxkit clean list                                                     # 历史批次
+wxkit clean verify --batch <id> [--full]                             # 对账（--full 逐文件 sha256）
+wxkit clean restore --batch <id> [--path 前缀]                       # 移回原位
+wxkit clean gc --older-than 30d [--force]                            # 物理删除过期隔离区
+wxkit clean export-files --out ~/Downloads/微信归档                   # 聊天文件复制归档（不删除）
+```
+
+安全边界（详见 `docs/plan-storage-cleanup.md`）：
+
+- **微信必须完全退出**才能 `--execute`（进程守卫，按 `--wechat-bin` 定位）。
+- 默认 dry-run；无交互模式必须 `--yes`；超过 20GB 或 20 万文件要求再次确认。
+- 24 小时内修改的文件一律不动（`--allow-recent` 覆盖）；硬链接共享文件默认跳过（`--include-shared`）。
+- 候选仅限 `msg/attach|video|file|migrate`、`cache/`、`temp/`、`business/` 前缀；`db_storage/**`、`Backup/`、配置与密钥永不在候选集。
+- `img-orig`/`rec`/`video`/`migrate`/`business` 等不可再生内容必须显式给出 `--chat` 或 `--before`，防止误删全量。
+- 清理后：被清原件的气泡显示"图片已过期或被清理"，**文字记录与未清理项完全不受影响**；缩略图可能随浏览从 CDN 回填（报告中已标注"可再生"）。
+- 隔离区默认写入 wxkit 数据目录（与数据根同卷校验，必要时回退到 `xwechat_files` 父目录旁的 `wxkit-quarantine/`）；`gc --force` 是唯一的物理删除入口。
+
+### 媒体映射库密钥
+
+`--scope media` 覆盖 `message/message_resource.db`、`message/media_<N>.db`、`message/hardlink.db` 与 `message/message_fts.db`（视频/文件的会话归因依赖这些库，见 `docs/media-mapping.md`）：
+
+```sh
+wxkit keys sync --scope media              # 与 chat 一样需先退出微信
+wxkit db schema --db message/media_0.db --json
+```
+
 ## Scope 与参数说明
 
 - `--scope chat`：`contact/contact.db`、`session/session.db` 以及数字分片 `message/message_<N>.db`（自动排除 `message_fts.db`、`message_resource.db` 与 `biz_message_*.db`）。
+- `--scope media`：`message/message_resource.db`、`message/media_<N>.db`、`message/hardlink.db`、`message/message_fts.db`（媒体映射库，供存储归因使用）。
 - `--scope emoji`：`emoticon/emoticon.db`。
 - `--scope favorite` 匹配 `favorite/favorite.db`。账号清单中 `favorite/` 下的库归入 `favorite` 分类。
 - `--scope all`：`db_storage/` 下全部数据库。

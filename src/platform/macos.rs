@@ -2,7 +2,7 @@ use super::{CaptureOptions, CaptureSummary};
 use crate::core::{accounts::Db, keystore::merge_verified_keys, sqlcipher::KeyMode};
 use anyhow::{anyhow, bail, Context, Result};
 use dialoguer::Input;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -94,18 +94,35 @@ impl Drop for ChildGuard {
     }
 }
 
+/// clean 等写操作前的进程守卫：微信是否正在运行。
+/// 以传入程序路径构造匹配串；路径不存在时无法定位程序，返回 false。
+pub fn wechat_running(wechat_bin: &Path) -> bool {
+    if !wechat_bin.try_exists().unwrap_or(false) {
+        return false;
+    }
+    wechat_is_running(wechat_bin)
+}
+
 fn wechat_is_running(wechat_app: &Path) -> bool {
-    let mut bundle_names = HashSet::<String>::new();
-    bundle_names.insert("WeChat.app".to_string());
-    if let Some(name) = wechat_app.file_name().and_then(|s| s.to_str()) {
-        if name.ends_with(".app") {
-            bundle_names.insert(name.to_string());
+    let mut needles: Vec<String> = vec![format!("{}/", wechat_app.display())];
+    if wechat_app
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.ends_with(".app"))
+    {
+        needles.push(format!("{}/Contents/", wechat_app.display()));
+    } else {
+        for ancestor in wechat_app.ancestors() {
+            if ancestor
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.ends_with(".app"))
+            {
+                needles.push(format!("{}/Contents/", ancestor.display()));
+                break;
+            }
         }
     }
-    let needles: Vec<String> = bundle_names
-        .into_iter()
-        .map(|n| format!("{n}/Contents/"))
-        .collect();
 
     let Ok(out) = Command::new("/bin/ps").args(["-A", "-o", "args="]).output() else {
         return false;

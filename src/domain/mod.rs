@@ -1,9 +1,11 @@
+pub mod clean;
 pub mod contact;
 pub mod emoji;
 pub mod favorite;
 pub mod message;
 pub mod session;
 pub mod stats;
+pub mod storage;
 
 use crate::core::{accounts::Db, cache, keystore::Store, paths::outside_source};
 use anyhow::{Context, Result};

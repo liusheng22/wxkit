@@ -64,6 +64,10 @@ fn resolve_path(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+pub fn resolve(path: &Path) -> Result<PathBuf> {
+    resolve_path(path)
+}
+
 pub fn outside_source(source: &Path, path: &Path) -> Result<PathBuf> {
     let source = resolve_path(source)?;
     let exists = source.try_exists()?;

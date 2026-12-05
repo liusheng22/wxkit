@@ -184,6 +184,12 @@ fn is_wechat_process_name(name: &str) -> bool {
     )
 }
 
+/// clean 等写操作前的进程守卫：微信是否正在运行。
+/// 程序路径不存在时无法定位微信（测试可注入假路径），返回 false。
+pub fn wechat_running(wechat_bin: &Path) -> bool {
+    wechat_bin.try_exists().unwrap_or(false) && !wechat_pids().is_empty()
+}
+
 fn wechat_pids() -> Vec<u32> {
     let mut pids: Vec<u32> = snapshot_processes()
         .into_iter()

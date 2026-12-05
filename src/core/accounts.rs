@@ -41,6 +41,8 @@ pub enum Scope {
     Chat,
     Emoji,
     Favorite,
+    /// 媒体映射库：message_resource / media_N / hardlink / message_fts
+    Media,
 }
 
 impl Scope {
@@ -55,6 +57,17 @@ impl Scope {
                         .strip_prefix("message/message_")
                         .and_then(|s| s.strip_suffix(".db"))
                         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }
+            Self::Media => {
+                matches!(
+                    rel,
+                    "message/message_resource.db"
+                        | "message/hardlink.db"
+                        | "message/message_fts.db"
+                ) || rel
+                    .strip_prefix("message/media_")
+                    .and_then(|s| s.strip_suffix(".db"))
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
             }
         }
     }

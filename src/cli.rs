@@ -7,9 +7,9 @@ use crate::{
         sqlcipher::KeyMode,
     },
     domain::{
-        self,
+        self, clean,
         contact::{self, ContactBook},
-        emoji, favorite, message, session, stats, Databases,
+        emoji, favorite, message, session, stats, storage, Databases,
     },
     platform,
 };
@@ -109,6 +109,143 @@ enum Command {
     /// 提取表情地址或下载图片
     #[command(subcommand)]
     Emoji(Emoji),
+    /// 盘点磁盘占用（只读，不写微信目录）
+    #[command(subcommand)]
+    Storage(StorageCmd),
+    /// 隔离式清理（默认预览；--execute 移入隔离区，可还原）
+    #[command(subcommand)]
+    Clean(CleanCmd),
+}
+
+#[derive(Subcommand)]
+enum StorageCmd {
+    /// 汇总占用（总量、分类、种类、去重、对账口径）
+    Summary {
+        /// 仅扫描媒体与文件（不读任何数据库，无需密钥）
+        #[arg(long)]
+        media_only: bool,
+    },
+    /// 每会话的媒体与数据库占用排行
+    Chats {
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+        /// 仅统计媒体（不读消息库）
+        #[arg(long)]
+        media_only: bool,
+    },
+    /// 文件级明细（按组/会话/时间/大小/扩展名过滤）
+    Files {
+        #[arg(long, value_delimiter = ',', value_enum)]
+        kind: Vec<storage::Group>,
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        since: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        until: Option<String>,
+        /// 最小文件大小（如 100M）
+        #[arg(long)]
+        min_size: Option<String>,
+        #[arg(long)]
+        max_size: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        ext: Vec<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// 清理建议与预计释放（只读）
+    Plan,
+}
+
+#[derive(Args)]
+struct CleanOptions {
+    /// 清理组（thumb,img-hd,img-orig,rec,video,cache,temp,migrate,business）；缺省=建议集
+    #[arg(long, value_delimiter = ',', value_enum)]
+    kind: Vec<storage::Group>,
+    #[arg(long)]
+    chat: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    since: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    before: Option<String>,
+    #[arg(long)]
+    min_size: Option<String>,
+    #[arg(long)]
+    max_size: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    ext: Vec<String>,
+    /// 包含硬链接共享文件（默认跳过）
+    #[arg(long)]
+    include_shared: bool,
+    /// 允许包含 24 小时内修改的文件（默认保护）
+    #[arg(long)]
+    allow_recent: bool,
+    /// 真正执行（缺省只预览）
+    #[arg(long)]
+    execute: bool,
+    /// 无交互模式的执行确认
+    #[arg(long)]
+    yes: bool,
+    /// 移动时计算 sha256 写入执行日志
+    #[arg(long)]
+    hash: bool,
+    /// 显式指定隔离区（必须与数据目录同卷且在微信目录外）
+    #[arg(long)]
+    quarantine_dir: Option<PathBuf>,
+    /// 人类可读预览的条目数
+    #[arg(long, default_value_t = 20)]
+    preview: usize,
+}
+
+#[derive(Subcommand)]
+enum CleanCmd {
+    /// 预览清理候选（只读）
+    Plan(CleanOptions),
+    /// 执行清理：默认预览；--execute 才移动到隔离区
+    Run(CleanOptions),
+    /// 查看历史批次
+    List,
+    /// 把隔离区文件移回原位
+    Restore {
+        #[arg(long)]
+        batch: String,
+        /// 仅还原匹配该相对路径前缀的条目
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// 对账批次（位置/大小/校验和）
+    Verify {
+        #[arg(long)]
+        batch: String,
+        /// 逐文件 sha256 校验（--hash 执行时才有记录）
+        #[arg(long)]
+        full: bool,
+    },
+    /// 物理删除过期批次的隔离区内容（--force 才删除）
+    Gc {
+        /// 保留时长，如 30d / 2w
+        #[arg(long, default_value = "30d")]
+        older_than: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// 把聊天文件复制归档到微信数据目录之外（不删除）
+    ExportFiles {
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        since: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        until: Option<String>,
+        #[arg(long)]
+        min_size: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        ext: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 10_000)]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -512,6 +649,8 @@ impl Cli {
                 )?)
             }
             Command::Favorites(cmd) => self.favorites(&sources, cmd),
+            Command::Storage(cmd) => self.storage_cmd(account, &sources, cmd),
+            Command::Clean(cmd) => self.clean_cmd(&root, account, &sources, &data, cmd),
             Command::Emoji(Emoji::Urls { out, print }) => {
                 let urls = sources.read(emoji::DB, emoji::urls)?;
                 if let Some(path) = out {
@@ -842,6 +981,303 @@ impl Cli {
         }
     }
 
+    fn storage_cmd(
+        &self,
+        account: &Account,
+        sources: &Databases<'_>,
+        cmd: &StorageCmd,
+    ) -> Result<()> {
+        let account_dir = account
+            .storage
+            .parent()
+            .context("账号目录无效")?
+            .to_path_buf();
+        let media_only = matches!(
+            cmd,
+            StorageCmd::Summary {
+                media_only: true,
+                ..
+            } | StorageCmd::Chats {
+                media_only: true,
+                ..
+            }
+        );
+        let book = if media_only {
+            ContactBook::default()
+        } else {
+            contact_book_or_empty(sources)
+        };
+        match cmd {
+            StorageCmd::Summary { .. } => {
+                let mut scan = storage::scan(&account_dir, &account.wxid, &book)?;
+                if !media_only {
+                    storage::with_db(&mut scan, sources, &book);
+                }
+                self.print_object(&storage::summary_value(
+                    &scan,
+                    crate::core::paths::now(),
+                    !media_only,
+                ))
+            }
+            StorageCmd::Chats { top, .. } => {
+                let mut scan = storage::scan(&account_dir, &account.wxid, &book)?;
+                if !media_only {
+                    storage::with_db(&mut scan, sources, &book);
+                }
+                self.print_object(&storage::chats_value(&scan, &scan.db, &book, *top))
+            }
+            StorageCmd::Files {
+                kind,
+                chat,
+                since,
+                until,
+                min_size,
+                max_size,
+                ext,
+                limit,
+            } => {
+                let (since, until) = message::time_range(since.as_deref(), until.as_deref())?;
+                let filter = storage::ItemFilter {
+                    groups: kind.clone(),
+                    chat: resolve_username(&book, chat)?,
+                    since,
+                    until,
+                    min_size: parse_size(min_size.as_deref())?,
+                    max_size: match max_size {
+                        Some(value) => Some(parse_size(Some(value))?),
+                        None => None,
+                    },
+                    exts: ext.clone(),
+                    include_shared: false,
+                };
+                let items = storage::collect_items(
+                    &account_dir,
+                    &book,
+                    &filter,
+                    (*limit).clamp(1, 10_000),
+                )?;
+                if self.json {
+                    self.print_object(&json!({
+                        "total_files": items.total_files,
+                        "total_bytes": items.total_bytes,
+                        "shared_skipped": items.shared_skipped,
+                        "shared_skipped_bytes": items.shared_skipped_bytes,
+                        "truncated": items.truncated,
+                        "limit": limit,
+                        "rows": items.rows,
+                    }))
+                } else {
+                    eprintln!(
+                        "匹配 {} 个文件 / {:.2} GB（显示最大 {} 条）",
+                        items.total_files,
+                        items.total_bytes as f64 / 1e9,
+                        items.rows.len(),
+                    );
+                    self.print_rows(&items.rows, &["chat_name", "kind", "size", "date", "rel"])
+                }
+            }
+            StorageCmd::Plan => {
+                let mut scan = storage::scan(&account_dir, &account.wxid, &book)?;
+                storage::with_db(&mut scan, sources, &book);
+                self.print_object(&storage::plan_value(&scan))
+            }
+        }
+    }
+
+    fn build_selection(
+        &self,
+        account_dir: &Path,
+        sources: &Databases<'_>,
+        options: &CleanOptions,
+    ) -> Result<clean::Selection> {
+        let book = contact_book_or_empty(sources);
+        let (since, until) =
+            message::time_range(options.since.as_deref(), options.before.as_deref())?;
+        let selector = clean::Selector {
+            groups: options.kind.clone(),
+            chat: resolve_username(&book, &options.chat)?,
+            since,
+            until,
+            min_size: parse_size(options.min_size.as_deref())?,
+            max_size: match &options.max_size {
+                Some(value) => Some(parse_size(Some(value))?),
+                None => None,
+            },
+            exts: options.ext.clone(),
+            include_shared: options.include_shared,
+            allow_recent: options.allow_recent,
+        };
+        clean::select(
+            account_dir,
+            &book,
+            &selector,
+            crate::core::paths::now() as i64,
+        )
+    }
+
+    fn print_selection(
+        &self,
+        selection: &clean::Selection,
+        mode: &str,
+        preview: usize,
+    ) -> Result<()> {
+        if self.json {
+            let mut value = serde_json::to_value(selection)?;
+            value["mode"] = json!(mode);
+            if mode == "dry-run" {
+                value["note"] =
+                    json!("加 --execute 才会移动文件；移入隔离区后可用 clean restore 还原");
+            }
+            self.print_object(&value)
+        } else {
+            eprintln!(
+                "{}：{} 个文件 / {:.2} GB，预计释放 {:.2} GB；硬链接跳过 {} 个 / {:.2} GB；白名单外跳过 {} 条",
+                mode,
+                selection.total_files,
+                selection.total_bytes as f64 / 1e9,
+                selection.reclaimable_bytes as f64 / 1e9,
+                selection.shared_skipped,
+                selection.shared_skipped_bytes as f64 / 1e9,
+                selection.skipped.len(),
+            );
+            if selection.groups.is_empty() {
+                eprintln!("未指定 --kind：使用低风险建议集（thumb/img-hd/cache/temp）");
+            }
+            let rows = &selection.items[..preview.min(selection.items.len())];
+            self.print_rows(rows, &["chat_name", "kind", "size", "date", "rel"])
+        }
+    }
+
+    fn clean_cmd(
+        &self,
+        root: &Path,
+        account: &Account,
+        sources: &Databases<'_>,
+        data: &Path,
+        cmd: &CleanCmd,
+    ) -> Result<()> {
+        let account_dir = account
+            .storage
+            .parent()
+            .context("账号目录无效")?
+            .to_path_buf();
+        match cmd {
+            CleanCmd::Plan(options) => {
+                let selection = self.build_selection(&account_dir, sources, options)?;
+                self.print_selection(&selection, "plan", options.preview)
+            }
+            CleanCmd::Run(options) => {
+                ensure!(
+                    !platform::wechat_running(&self.wechat_bin),
+                    "检测到微信正在运行：清理前请先完全退出微信"
+                );
+                let selection = self.build_selection(&account_dir, sources, options)?;
+                if !options.execute {
+                    return self.print_selection(&selection, "dry-run", options.preview);
+                }
+                ensure!(selection.total_files > 0, "候选为空，无需执行");
+                let quarantine = clean::choose_quarantine(
+                    root,
+                    &account_dir,
+                    data,
+                    options.quarantine_dir.as_deref(),
+                )?;
+                let large = selection.total_bytes > clean::LARGE_BYTES
+                    || selection.total_files > clean::LARGE_FILES;
+                if self.no_interactive || !io::stdin().is_terminal() || !io::stderr().is_terminal()
+                {
+                    ensure!(
+                        options.yes,
+                        "无交互模式执行清理需要 --yes 确认（将移动 {} 个文件 / {:.2} GB 到隔离区）",
+                        selection.total_files,
+                        selection.total_bytes as f64 / 1e9,
+                    );
+                } else {
+                    let confirmed = dialoguer::Confirm::new()
+                        .with_prompt(format!(
+                            "将移动 {} 个文件 / {:.2} GB 到隔离区（可 restore 还原），是否继续",
+                            selection.total_files,
+                            selection.total_bytes as f64 / 1e9,
+                        ))
+                        .default(false)
+                        .interact()?;
+                    ensure!(confirmed, "已取消");
+                    if large {
+                        let confirmed = dialoguer::Confirm::new()
+                            .with_prompt("本次超过大批量阈值，再次确认")
+                            .default(false)
+                            .interact()?;
+                        ensure!(confirmed, "已取消");
+                    }
+                }
+                let batch =
+                    clean::create_batch(&quarantine, &account.wxid, &account_dir, &selection)?;
+                let report = clean::execute(&account_dir, &batch, &selection, options.hash)?;
+                self.print_object(&report)
+            }
+            CleanCmd::List => {
+                let quarantine = clean::choose_quarantine(root, &account_dir, data, None)?;
+                let rows = clean::list(&quarantine, &account.wxid)?;
+                self.print_rows(
+                    &rows,
+                    &[
+                        "batch",
+                        "status",
+                        "created_at",
+                        "planned",
+                        "planned_bytes",
+                        "moved",
+                        "moved_bytes",
+                    ],
+                )
+            }
+            CleanCmd::Restore { batch, path } => {
+                let quarantine = clean::choose_quarantine(root, &account_dir, data, None)?;
+                let dir = batch_dir(&quarantine, &account.wxid, batch)?;
+                let result = clean::restore(&dir, path.as_deref())?;
+                self.print_object(&result)
+            }
+            CleanCmd::Verify { batch, full } => {
+                let quarantine = clean::choose_quarantine(root, &account_dir, data, None)?;
+                let dir = batch_dir(&quarantine, &account.wxid, batch)?;
+                let result = clean::verify(&dir, *full)?;
+                self.print_object(&result)
+            }
+            CleanCmd::Gc { older_than, force } => {
+                let days = parse_days(older_than)?;
+                let quarantine = clean::choose_quarantine(root, &account_dir, data, None)?;
+                let result = clean::gc(&quarantine, &account.wxid, days, *force)?;
+                self.print_object(&result)
+            }
+            CleanCmd::ExportFiles {
+                chat,
+                since,
+                until,
+                min_size,
+                ext,
+                out,
+                limit,
+            } => {
+                let (since, until) = message::time_range(since.as_deref(), until.as_deref())?;
+                let book = contact_book_or_empty(sources);
+                let chat = resolve_username(&book, chat)?;
+                let result = clean::export_files(
+                    root,
+                    &account_dir,
+                    &book,
+                    chat.as_deref(),
+                    since,
+                    until,
+                    parse_size(min_size.as_deref())?,
+                    ext,
+                    out,
+                    *limit,
+                )?;
+                self.print_object(&result)
+            }
+        }
+    }
+
     fn print_object(&self, object: &impl Serialize) -> Result<()> {
         let mut output = io::stdout().lock();
         if self.json {
@@ -982,4 +1418,65 @@ fn contact_book_or_empty(sources: &Databases<'_>) -> ContactBook {
             eprintln!("警告：通讯录不可读，使用会话标识：{e:#}");
             ContactBook::default()
         })
+}
+
+/// "100M" / "1.5G" / 字节数 → 字节（K/M/G/T 按 1024 进制）。
+fn parse_size(input: Option<&str>) -> Result<u64> {
+    let Some(text) = input.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(0);
+    };
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let value: f64 = number
+        .parse()
+        .with_context(|| format!("大小格式无效: {input:?}"))?;
+    let normalized = unit.trim().to_ascii_lowercase().replace("ib", "b");
+    let multiplier = match normalized.as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1024.0,
+        "m" | "mb" => 1024.0 * 1024.0,
+        "g" | "gb" => 1024f64 * 1024.0 * 1024.0,
+        "t" | "tb" => 1024f64 * 1024.0 * 1024.0 * 1024.0,
+        _ => bail!("大小单位无效: {input:?}（支持 B/K/M/G/T）"),
+    };
+    ensure!(value.is_finite() && value >= 0.0, "大小格式无效: {input:?}");
+    Ok((value * multiplier) as u64)
+}
+
+/// "30d" / "2w" / "45" → 天数。
+fn parse_days(input: &str) -> Result<u64> {
+    let text = input.trim().to_ascii_lowercase();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let value: u64 = number
+        .parse()
+        .with_context(|| format!("时长格式无效: {input:?}"))?;
+    match unit {
+        "" | "d" => Ok(value),
+        "w" => Ok(value * 7),
+        _ => bail!("时长单位无效: {input:?}（支持 d/w）"),
+    }
+}
+
+/// 会话参数 → username（优先完整账号，其次备注/昵称/别名）。
+fn resolve_username(book: &ContactBook, chat: &Option<String>) -> Result<Option<String>> {
+    Ok(match chat {
+        Some(query) => Some(
+            book.resolve_chat(query)?
+                .map_or_else(|| query.clone(), |contact| contact.username.clone()),
+        ),
+        None => None,
+    })
+}
+
+/// 批次 id 校验（同 clean::valid_batch_id），再拼接路径。
+fn batch_dir(quarantine: &Path, wxid: &str, batch: &str) -> Result<PathBuf> {
+    ensure!(clean::valid_batch_id(batch), "批次 id 无效");
+    let dir = quarantine.join(wxid).join(batch);
+    ensure!(dir.is_dir(), "未找到批次 {}", batch);
+    Ok(dir)
 }
