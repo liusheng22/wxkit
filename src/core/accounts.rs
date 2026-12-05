@@ -62,7 +62,7 @@ impl Scope {
                 matches!(
                     rel,
                     "message/message_resource.db"
-                        | "message/hardlink.db"
+                        | "hardlink/hardlink.db"
                         | "message/message_fts.db"
                 ) || rel
                     .strip_prefix("message/media_")

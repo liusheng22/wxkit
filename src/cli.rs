@@ -1007,9 +1007,11 @@ impl Cli {
         } else {
             contact_book_or_empty(sources)
         };
+        let resource = self.build_resource_index(media_only, sources);
         match cmd {
             StorageCmd::Summary { .. } => {
-                let mut scan = storage::scan(&account_dir, &account.wxid, &book)?;
+                let mut scan =
+                    storage::scan(&account_dir, &account.wxid, &book, resource.as_ref())?;
                 if !media_only {
                     storage::with_db(&mut scan, sources, &book);
                 }
@@ -1020,7 +1022,8 @@ impl Cli {
                 ))
             }
             StorageCmd::Chats { top, .. } => {
-                let mut scan = storage::scan(&account_dir, &account.wxid, &book)?;
+                let mut scan =
+                    storage::scan(&account_dir, &account.wxid, &book, resource.as_ref())?;
                 if !media_only {
                     storage::with_db(&mut scan, sources, &book);
                 }
@@ -1055,6 +1058,7 @@ impl Cli {
                     &book,
                     &filter,
                     (*limit).clamp(1, 10_000),
+                    resource.as_ref(),
                 )?;
                 if self.json {
                     self.print_object(&json!({
@@ -1077,7 +1081,8 @@ impl Cli {
                 }
             }
             StorageCmd::Plan => {
-                let mut scan = storage::scan(&account_dir, &account.wxid, &book)?;
+                let mut scan =
+                    storage::scan(&account_dir, &account.wxid, &book, resource.as_ref())?;
                 storage::with_db(&mut scan, sources, &book);
                 self.print_object(&storage::plan_value(&scan))
             }
@@ -1089,6 +1094,7 @@ impl Cli {
         account_dir: &Path,
         sources: &Databases<'_>,
         options: &CleanOptions,
+        resource: Option<&domain::resource::ResourceIndex>,
     ) -> Result<clean::Selection> {
         let book = contact_book_or_empty(sources);
         let (since, until) =
@@ -1112,7 +1118,21 @@ impl Cli {
             &book,
             &selector,
             crate::core::paths::now() as i64,
+            resource,
         )
+    }
+
+    /// 资源索引：media_only 或密钥缺失时为 None（视频/文件退回无归因路径）。
+    fn build_resource_index(
+        &self,
+        skip: bool,
+        sources: &Databases<'_>,
+    ) -> Option<domain::resource::ResourceIndex> {
+        if skip {
+            return None;
+        }
+        let index = domain::resource::build(sources);
+        index.available().then_some(index)
     }
 
     fn print_selection(
@@ -1163,7 +1183,9 @@ impl Cli {
             .to_path_buf();
         match cmd {
             CleanCmd::Plan(options) => {
-                let selection = self.build_selection(&account_dir, sources, options)?;
+                let resource = self.build_resource_index(false, sources);
+                let selection =
+                    self.build_selection(&account_dir, sources, options, resource.as_ref())?;
                 self.print_selection(&selection, "plan", options.preview)
             }
             CleanCmd::Run(options) => {
@@ -1171,7 +1193,9 @@ impl Cli {
                     !platform::wechat_running(&self.wechat_bin),
                     "检测到微信正在运行：清理前请先完全退出微信"
                 );
-                let selection = self.build_selection(&account_dir, sources, options)?;
+                let resource = self.build_resource_index(false, sources);
+                let selection =
+                    self.build_selection(&account_dir, sources, options, resource.as_ref())?;
                 if !options.execute {
                     return self.print_selection(&selection, "dry-run", options.preview);
                 }

@@ -1,3 +1,4 @@
+use super::fixture::ResourceEntry;
 use super::{args, fixture::Fixture, json, run};
 use anyhow::Result;
 use serde_json::Value;
@@ -354,4 +355,111 @@ fn quarantine_root(fx: &Fixture) -> std::path::PathBuf {
     #[cfg(windows)]
     let base = fx.user.join("local/wxkit/quarantine");
     base
+}
+
+#[test]
+fn clean_uses_resource_attribution_and_blocks_shared() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.contact_db()?;
+    let video_user = fx.md5hex("video-user");
+    let video_shared = fx.md5hex("video-shared");
+    let entries = vec![
+        ResourceEntry {
+            message_id: 1,
+            chat: super::fixture::USER,
+            md5: Some(video_user.clone()),
+            dtype: 131_074,
+            size: 700,
+            create_time: 1_700_000_000,
+            status: 1,
+            file_name: None,
+        },
+        ResourceEntry {
+            message_id: 2,
+            chat: super::fixture::USER,
+            md5: Some(video_shared.clone()),
+            dtype: 131_074,
+            size: 300,
+            create_time: 1_700_000_200,
+            status: 1,
+            file_name: None,
+        },
+        ResourceEntry {
+            message_id: 3,
+            chat: super::fixture::GROUP,
+            md5: Some(video_shared.clone()),
+            dtype: 131_074,
+            size: 300,
+            create_time: 1_700_000_300,
+            status: 1,
+            file_name: None,
+        },
+    ];
+    fx.resource_db(&entries)?;
+    for md5 in [&video_user, &video_shared] {
+        let path = fx.file(
+            &format!("msg/video/2023-11/{md5}.mp4"),
+            if md5 == &video_user { 700 } else { 300 },
+        )?;
+        fx.age(&path, 30)?;
+    }
+    // 无 --chat：共享内容随时间窗批量清理，不受保护
+    let output = run_clean(
+        &fx,
+        &["clean", "plan", "--kind", "video", "--before", "2099-01-01"],
+    )?;
+    let value = json(output);
+    assert_eq!(value["total_files"], 2);
+    // --chat 张三：共享视频默认保护
+    let output = run_clean(&fx, &["clean", "plan", "--kind", "video", "--chat", "张三"])?;
+    let value = json(output);
+    assert_eq!(value["total_files"], 1);
+    let reasons: Vec<&str> = value["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["reason"].as_str().unwrap())
+        .collect();
+    assert!(reasons.contains(&"shared-content"));
+    // --include-shared 解锁
+    let output = run_clean(
+        &fx,
+        &[
+            "clean",
+            "plan",
+            "--kind",
+            "video",
+            "--chat",
+            "张三",
+            "--include-shared",
+        ],
+    )?;
+    let value = json(output);
+    assert_eq!(value["total_files"], 2);
+    // 执行：只清张三独享的视频
+    let output = run_clean(
+        &fx,
+        &[
+            "clean",
+            "run",
+            "--kind",
+            "video",
+            "--chat",
+            "张三",
+            "--execute",
+            "--yes",
+        ],
+    )?;
+    let value = json(output);
+    assert_eq!(value["moved"], 1);
+    assert_eq!(value["moved_bytes"], 700);
+    assert!(!fx
+        .account()
+        .join(format!("msg/video/2023-11/{video_user}.mp4"))
+        .exists());
+    assert!(fx
+        .account()
+        .join(format!("msg/video/2023-11/{video_shared}.mp4"))
+        .exists());
+    Ok(())
 }

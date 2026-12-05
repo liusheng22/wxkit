@@ -386,9 +386,14 @@ pub struct Scan {
     pub chats: BTreeMap<String, BTreeMap<&'static str, Counts>>,
     /// 无法映射到联系人的 attach 目录（含已删除联系人）。
     pub unmatched_attach: BTreeMap<String, Counts>,
-    /// 视频与聊天文件在 v1 无会话归因，单列。
+    /// 仍无会话归因的视频/聊天文件（资源库未命中）。
     pub unattributed_video: Counts,
     pub unattributed_file: Counts,
+    /// 经资源库归因的视频/聊天文件（与 unattributed_* 相加 = 全量）。
+    pub attributed_video: Counts,
+    pub attributed_file: Counts,
+    /// 内容被多会话共享（同一 md5/文件名）的文件数。
+    pub shared_content_files: u64,
     pub db: DbUsage,
     pub layout_unknown: Vec<String>,
 }
@@ -399,6 +404,71 @@ fn md5_hex(text: &str) -> String {
 
 pub fn md5_map(book: &ContactBook) -> HashMap<String, String> {
     book.usernames().map(|u| (md5_hex(u), u.clone())).collect()
+}
+
+/// 会话归因结果：(主属主 username, 内容是否被多会话共享)。
+pub type ChatOwner = (Option<String>, bool);
+
+/// 把一个磁盘文件归因到会话集合（按 username 排序）。
+/// 优先级：资源库 md5/文件名 → attach 目录 md5 → 空集合（无归因）。
+pub fn owners(
+    class: &Class,
+    rel: &str,
+    contact_map: &HashMap<String, String>,
+    resource: Option<&super::resource::ResourceIndex>,
+) -> Vec<String> {
+    let name = rel.rsplit('/').next().unwrap_or_default();
+    let from_dir = || -> Vec<String> {
+        class
+            .chat_md5
+            .as_ref()
+            .and_then(|md5| contact_map.get(md5).cloned())
+            .into_iter()
+            .collect()
+    };
+    match class.kind {
+        // Img 变体：stem = 去掉 .dat 与变体后缀的资源 md5
+        "img_orig" | "img_hd" | "img_thumb" | "thumb_m" => {
+            let Some(base) = name.strip_suffix(".dat") else {
+                return from_dir();
+            };
+            let md5 = base
+                .strip_suffix("_t_M")
+                .or_else(|| base.strip_suffix("_h"))
+                .or_else(|| base.strip_suffix("_t"))
+                .unwrap_or(base);
+            if let Some(res) = resource {
+                if let Some(chats) = res.chats_by_md5(md5) {
+                    return chats.to_vec();
+                }
+            }
+            from_dir()
+        }
+        // 视频与封面：文件名 md5
+        "video" | "video_thumb" => {
+            let md5 = name
+                .strip_suffix(".mp4")
+                .or_else(|| name.strip_suffix("_thumb.jpg"))
+                .unwrap_or(name);
+            if let Some(res) = resource {
+                if let Some(chats) = res.chats_by_md5(md5) {
+                    return chats.to_vec();
+                }
+            }
+            Vec::new()
+        }
+        // 聊天文件：文件名
+        "file" => {
+            if let Some(res) = resource {
+                if let Some(chats) = res.chats_by_file(name) {
+                    return chats.to_vec();
+                }
+            }
+            Vec::new()
+        }
+        // Rec 内容等已有目录级归因
+        _ => from_dir(),
+    }
 }
 
 /// 按会话统计消息库占用（dbstat 虚表，只读快照）。密钥缺失的分片进 unavailable。
@@ -463,7 +533,12 @@ fn md5_prefix(md5: &str) -> String {
 }
 
 /// 汇总盘点（纯文件系统遍历；数据库侧统计由 with_db 单独补充）。
-pub fn scan(account_root: &Path, wxid: &str, book: &ContactBook) -> Result<Scan> {
+pub fn scan(
+    account_root: &Path,
+    wxid: &str,
+    book: &ContactBook,
+    resource: Option<&super::resource::ResourceIndex>,
+) -> Result<Scan> {
     let walked = walk(account_root)?;
     let map = md5_map(book);
     let mut scan = Scan {
@@ -503,22 +578,35 @@ pub fn scan(account_root: &Path, wxid: &str, book: &ContactBook) -> Result<Scan>
                 *scan.shared_by_kind.entry(class.kind).or_default() += rec.size;
             }
         }
-        if class.category == "chat_media" {
-            if let Some(md5) = &class.chat_md5 {
-                if let Some(username) = map.get(md5) {
-                    let per_chat = scan.chats.entry(username.clone()).or_default();
-                    per_chat.entry(class.kind).or_default().add(rec.size);
-                } else {
-                    scan.unmatched_attach
-                        .entry(md5.clone())
-                        .or_default()
-                        .add(rec.size);
-                }
-            } else if class.kind == "video" {
-                scan.unattributed_video.add(rec.size);
-            } else if class.kind == "file" {
-                scan.unattributed_file.add(rec.size);
+        if class.category != "chat_media" {
+            continue;
+        }
+        let owner_list = owners(class, &rec.rel, &map, resource);
+        if owner_list.len() > 1 {
+            scan.shared_content_files += 1;
+        }
+        if !owner_list.is_empty() {
+            for owner in &owner_list {
+                let per_chat = scan.chats.entry(owner.clone()).or_default();
+                per_chat.entry(class.kind).or_default().add(rec.size);
             }
+            if class.kind == "video" {
+                scan.attributed_video.add(rec.size);
+            } else if class.kind == "file" {
+                scan.attributed_file.add(rec.size);
+            }
+        } else if class.chat_md5.is_some() {
+            // attach 目录存在但联系人与资源库都无法解析
+            if let Some(md5) = &class.chat_md5 {
+                scan.unmatched_attach
+                    .entry(md5.clone())
+                    .or_default()
+                    .add(rec.size);
+            }
+        } else if class.kind == "video" || class.kind == "video_thumb" {
+            scan.unattributed_video.add(rec.size);
+        } else if class.kind == "file" {
+            scan.unattributed_file.add(rec.size);
         }
     }
     scan.dirs = walked.dirs;
@@ -560,6 +648,19 @@ pub fn summary_value(scan: &Scan, generated_at: u64, book_loaded: bool) -> Value
         "dedupe": {"groups":scan.shared.groups, "shared_files":scan.shared.files,
             "shared_logical_bytes":scan.shared.logical, "unique_bytes":scan.shared.unique,
             "reclaimable_if_deduped":scan.shared.logical},
+        "attribution": {
+            "resource_db": scan.attributed_video.files > 0 || scan.attributed_file.files > 0,
+            "video": {"attributed_bytes": scan.attributed_video.logical,
+                "unattributed_bytes": scan.unattributed_video.logical,
+                "rate": (scan.attributed_video.logical as f64)
+                    / ((scan.attributed_video.logical + scan.unattributed_video.logical).max(1) as f64)},
+            "file": {"attributed_bytes": scan.attributed_file.logical,
+                "unattributed_bytes": scan.unattributed_file.logical,
+                "rate": (scan.attributed_file.logical as f64)
+                    / ((scan.attributed_file.logical + scan.unattributed_file.logical).max(1) as f64)},
+            "shared_content_files": scan.shared_content_files,
+            "note": "resource_db=false 时运行 wxkit keys sync --scope media 以启用视频/文件归因",
+        },
         "db": {"enabled":scan.db.enabled, "chats":scan.db.chats.len(), "overhead":scan.db.overhead,
             "ok_shards":scan.db.ok_shards, "unavailable_shards":scan.db.unavailable_shards},
         "unmatched_attach_dirs": scan.unmatched_attach.len(),
@@ -633,6 +734,8 @@ pub struct Item {
     pub nlink: u64,
     pub chat_username: Option<String>,
     pub chat_name: String,
+    /// 同一 md5/文件名被多会话共享（清理会影响所有会话）。
+    pub content_shared: bool,
 }
 
 pub struct Items {
@@ -643,7 +746,6 @@ pub struct Items {
     pub shared_skipped_bytes: u64,
     pub truncated: bool,
 }
-
 #[derive(Default)]
 pub struct ItemFilter {
     pub groups: Vec<Group>,
@@ -669,7 +771,8 @@ impl ItemFilter {
     }
 }
 
-fn make_item(rec: &Rec, class: &Class, chat_username: Option<String>, book: &ContactBook) -> Item {
+fn make_item(rec: &Rec, class: &Class, owner: ChatOwner, book: &ContactBook) -> Item {
+    let (chat_username, content_shared) = owner;
     Item {
         rel: rec.rel.clone(),
         category: class.category,
@@ -683,6 +786,7 @@ fn make_item(rec: &Rec, class: &Class, chat_username: Option<String>, book: &Con
             .as_deref()
             .map(|u| book.name(u).to_string())
             .unwrap_or_else(|| "未归因".to_string()),
+        content_shared,
     }
 }
 
@@ -779,6 +883,7 @@ pub fn collect_items(
     book: &ContactBook,
     filter: &ItemFilter,
     limit: usize,
+    resource: Option<&super::resource::ResourceIndex>,
 ) -> Result<Items> {
     let walked = walk(account_root)?;
     let map = md5_map(book);
@@ -814,24 +919,29 @@ pub fn collect_items(
         {
             continue;
         }
-        let chat_username = class
-            .chat_md5
-            .as_ref()
-            .and_then(|md5| map.get(md5).cloned());
+        let owner_list = owners(class, &rec.rel, &map, resource);
+        let content_shared = owner_list.len() > 1;
+        let chat_username = owner_list.first().cloned();
         if let Some(chat) = &filter.chat {
-            if chat_username.as_deref() != Some(chat.as_str()) {
+            if !owner_list.iter().any(|owner| owner == chat) {
                 continue;
             }
         }
         total_files += 1;
         total_bytes += rec.size;
         if rows.len() < limit {
-            rows.push(make_item(&rec, class, chat_username, book));
+            rows.push(make_item(
+                &rec,
+                class,
+                (chat_username.clone(), content_shared),
+                book,
+            ));
         } else if let Some(min_size) = rows.iter().map(|item| item.size).min() {
             // 保留"最大优先"的列表语义：容量满后仅当新条目更大时替换最小项。
             if min_size < rec.size {
                 if let Some(index) = rows.iter().position(|item| item.size == min_size) {
-                    rows[index] = make_item(&rec, class, chat_username, book);
+                    rows[index] =
+                        make_item(&rec, class, (chat_username.clone(), content_shared), book);
                 }
             }
         }

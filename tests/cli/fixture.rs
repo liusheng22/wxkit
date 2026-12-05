@@ -40,7 +40,7 @@ impl Fixture {
     }
 
     pub fn md5hex(&self, text: &str) -> String {
-        format!("{:x}", md5::compute(text.as_bytes()))
+        format!("{:032x}", md5::compute(text.as_bytes()))
     }
 
     pub fn file(&self, rel: &str, size: usize) -> Result<PathBuf> {
@@ -113,4 +113,108 @@ impl Fixture {
         fs::copy(from, to)?;
         Ok(())
     }
+
+    // ---- 合成 message_resource.db（明文，无需密钥） ----
+
+    pub fn resource_db(&self, entries: &[ResourceEntry]) -> Result<()> {
+        let dir = self.account().join("db_storage/message");
+        fs::create_dir_all(&dir)?;
+        let conn = Connection::open(dir.join("message_resource.db"))?;
+        conn.execute_batch(
+            "CREATE TABLE ChatName2Id(user_name TEXT, update_time INTEGER);
+            CREATE TABLE MessageResourceInfo(message_id INTEGER PRIMARY KEY, chat_id INTEGER,
+                sender_id INTEGER, message_local_type INTEGER, message_create_time INTEGER,
+                message_local_id INTEGER, message_svr_id INTEGER, message_origin_source INTEGER,
+                packed_info BLOB);
+            CREATE TABLE MessageResourceDetail(resource_id INTEGER PRIMARY KEY, message_id INTEGER,
+                type INTEGER, size INTEGER, create_time INTEGER, access_time INTEGER,
+                status INTEGER, data_index TEXT, packed_info BLOB);",
+        )?;
+        // ChatName2Id 每个会话一行；rowid 从 1 起，Info.chat_id 引用它。
+        let mut chats: Vec<&str> = Vec::new();
+        for entry in entries {
+            if !chats.contains(&entry.chat) {
+                chats.push(entry.chat);
+            }
+        }
+        for chat in &chats {
+            conn.execute(
+                "INSERT INTO ChatName2Id(user_name, update_time) VALUES(?1, 0)",
+                [chat],
+            )?;
+        }
+        let chat_id = |chat: &str| chats.iter().position(|c| *c == chat).unwrap_or(0) as i64 + 1;
+        for (index, entry) in entries.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO MessageResourceInfo(message_id, chat_id, sender_id,
+                    message_local_type, message_create_time, message_local_id,
+                    message_svr_id, message_origin_source, packed_info)
+                 VALUES(?1,?2,0,0,?3,?4,0,0,?5)",
+                rusqlite::params![
+                    entry.message_id,
+                    chat_id(entry.chat),
+                    entry.create_time,
+                    entry.message_id,
+                    entry.md5.as_deref().map(info_packed),
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO MessageResourceDetail(resource_id, message_id, type, size,
+                    create_time, access_time, status, data_index, packed_info)
+                 VALUES(?1,?2,?3,?4,?5,0,?6,'0',?7)",
+                rusqlite::params![
+                    (index + 1) as i64,
+                    entry.message_id,
+                    entry.dtype,
+                    entry.size,
+                    entry.create_time,
+                    entry.status,
+                    entry.file_name.as_deref().map(detail_packed),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub struct ResourceEntry {
+    pub message_id: i64,
+    pub chat: &'static str,
+    pub md5: Option<String>,
+    pub dtype: i64,
+    pub size: i64,
+    pub create_time: i64,
+    pub status: i64,
+    pub file_name: Option<String>,
+}
+
+fn pb_varint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+    out
+}
+
+fn pb_bytes(tag: u64, data: &[u8]) -> Vec<u8> {
+    let mut out = pb_varint((tag << 3) | 2);
+    out.extend(pb_varint(data.len() as u64));
+    out.extend_from_slice(data);
+    out
+}
+
+/// MessageResourceInfo.packed_info = {2:{1:"<md5hex>"}}。
+pub fn info_packed(md5: &str) -> Vec<u8> {
+    pb_bytes(2, &pb_bytes(1, md5.as_bytes()))
+}
+
+/// MessageResourceDetail.packed_info = {1:{1:"文件名"}}。
+pub fn detail_packed(name: &str) -> Vec<u8> {
+    pb_bytes(1, &pb_bytes(1, name.as_bytes()))
 }

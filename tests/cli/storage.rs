@@ -1,3 +1,4 @@
+use super::fixture::ResourceEntry;
 use super::{args, fixture::Fixture, json, run};
 use anyhow::Result;
 use serde_json::Value;
@@ -75,7 +76,7 @@ fn summary_reports_categories_kinds_and_dedupe() -> Result<()> {
     assert_eq!(dedupe["groups"], 1);
     assert_eq!(dedupe["shared_files"], 1);
     assert_eq!(dedupe["shared_logical_bytes"], 128);
-    assert_eq!(value["chat_media_bytes"]["video"], 700);
+    assert_eq!(value["chat_media_bytes"]["video"], 730); // v1.mp4(700) + 未归因封面 v1_thumb(30)
     assert_eq!(value["chat_media_bytes"]["file"], 400);
     assert_eq!(value["unmatched_attach_dirs"], 1);
     // du 对账口径：allocated >= logical，且按块对齐
@@ -225,6 +226,143 @@ fn plan_suggested_reclaimable_excludes_never_clean() -> Result<()> {
     assert_eq!(never["bytes"], 700);
     assert!(never["db_storage_bytes"].as_u64().unwrap() > 0);
     assert_eq!(never["misc_bytes"], 8);
+    Ok(())
+}
+
+#[test]
+fn resource_db_attributes_video_file_and_flags_shared() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.contact_db()?;
+    let video_user = fx.md5hex("video-user");
+    let video_group = fx.md5hex("video-group");
+    let video_shared = fx.md5hex("video-shared");
+    let file_user = "发票归档.pdf";
+    let entries = vec![
+        // 视频归 张三
+        ResourceEntry {
+            message_id: 1,
+            chat: super::fixture::USER,
+            md5: Some(video_user.clone()),
+            dtype: 131_074,
+            size: 700,
+            create_time: 1_700_000_000,
+            status: 1,
+            file_name: None,
+        },
+        // 视频归 群A
+        ResourceEntry {
+            message_id: 2,
+            chat: super::fixture::GROUP,
+            md5: Some(video_group.clone()),
+            dtype: 131_074,
+            size: 500,
+            create_time: 1_700_000_100,
+            status: 1,
+            file_name: None,
+        },
+        // 共享视频：两个会话都有这条消息引用同一 md5
+        ResourceEntry {
+            message_id: 3,
+            chat: super::fixture::USER,
+            md5: Some(video_shared.clone()),
+            dtype: 131_074,
+            size: 300,
+            create_time: 1_700_000_200,
+            status: 1,
+            file_name: None,
+        },
+        ResourceEntry {
+            message_id: 4,
+            chat: super::fixture::GROUP,
+            md5: Some(video_shared.clone()),
+            dtype: 131_074,
+            size: 300,
+            create_time: 1_700_000_300,
+            status: 1,
+            file_name: None,
+        },
+        // 聊天文件按文件名归 张三
+        ResourceEntry {
+            message_id: 5,
+            chat: super::fixture::USER,
+            md5: None,
+            dtype: 334_2339,
+            size: 400,
+            create_time: 1_700_000_400,
+            status: 1,
+            file_name: Some(file_user.to_string()),
+        },
+    ];
+    fx.resource_db(&entries)?;
+    // 磁盘文件与资源一一对应
+    fx.file(&format!("msg/video/2023-11/{video_user}.mp4"), 700)?;
+    fx.file(&format!("msg/video/2023-11/{video_group}.mp4"), 500)?;
+    fx.file(&format!("msg/video/2023-11/{video_shared}.mp4"), 300)?;
+    fx.file(&format!("msg/file/2023-11/{file_user}"), 400)?;
+    // 把资源文件时间回拨到 30 天前，绕开 24h 保护窗
+    fx.age(
+        &fx.account()
+            .join(format!("msg/video/2023-11/{video_user}.mp4")),
+        30,
+    )?;
+    fx.age(
+        &fx.account()
+            .join(format!("msg/video/2023-11/{video_group}.mp4")),
+        30,
+    )?;
+    fx.age(
+        &fx.account()
+            .join(format!("msg/video/2023-11/{video_shared}.mp4")),
+        30,
+    )?;
+    fx.age(
+        &fx.account().join(format!("msg/file/2023-11/{file_user}")),
+        30,
+    )?;
+
+    // summary：归因率
+    let output = run(&fx.root, &fx.user, &args(&["storage", "summary"]))?;
+    let value = json(output);
+    assert_eq!(value["attribution"]["video"]["attributed_bytes"], 1500);
+    assert_eq!(value["attribution"]["video"]["unattributed_bytes"], 0);
+    assert_eq!(value["attribution"]["file"]["attributed_bytes"], 400);
+    assert_eq!(value["attribution"]["shared_content_files"], 1);
+    // chats：共享内容记给排序在前的会话（"100@chatroom" < "wxid_a"）
+    let output = run(
+        &fx.root,
+        &fx.user,
+        &args(&["storage", "chats", "--top", "10"]),
+    )?;
+    let value = json(output);
+    let rows = value["chats"].as_array().unwrap();
+    let group_row = rows
+        .iter()
+        .find(|r| r["username"] == super::fixture::GROUP)
+        .unwrap();
+    assert_eq!(group_row["media_bytes"], 500 + 300); // 自己的视频 + 共享视频（记给每个属主）
+    let user_row = rows
+        .iter()
+        .find(|r| r["username"] == super::fixture::USER)
+        .unwrap();
+    assert_eq!(user_row["media_bytes"], 700 + 400 + 300);
+    // files --chat 张三：视频与聊天文件都可按会话过滤
+    let output = run(
+        &fx.root,
+        &fx.user,
+        &args(&["storage", "files", "--chat", "张三", "--limit", "100"]),
+    )?;
+    let value = json(output);
+    // 独享视频 + 共享视频（张三是属主之一，标记 content_shared）
+    assert_eq!(value["total_files"], 2);
+    let rows = value["rows"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .any(|r| r["rel"].as_str().unwrap().contains(&video_user) && r["content_shared"] == false));
+    assert!(
+        rows.iter()
+            .any(|r| r["rel"].as_str().unwrap().contains(&video_shared)
+                && r["content_shared"] == true)
+    );
     Ok(())
 }
 

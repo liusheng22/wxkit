@@ -3,6 +3,7 @@ pub mod contact;
 pub mod emoji;
 pub mod favorite;
 pub mod message;
+pub mod resource;
 pub mod session;
 pub mod stats;
 pub mod storage;

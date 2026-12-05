@@ -161,7 +161,9 @@ wxkit storage plan --json                  # 清理建议与预计释放
 ```
 
 - `files/--kind` 取值：`thumb`（三类缩略图，可再生）、`img-hd`（高清副本，清后退回普通清晰度）、`img-orig`（图片原件，清后气泡变占位图）、`rec`（转发/合并内容媒体）、`video`（视频）、`cache`、`temp`、`migrate`、`business`；缺省=全部可清理组。
-- 图片与转发内容按 `msg/attach/<md5(用户名)>` 精确归因到会话；视频与聊天文件暂按时间/大小清理（归因映射见 `docs/media-mapping.md`）。
+- 图片、视频与聊天文件均归因到会话：图片/转发内容按 `msg/attach/<md5(用户名)>` 与资源库 md5；
+  视频与聊天文件经 `message_resource.db`（`keys sync --scope media` 抓取后自动启用，详见 `docs/media-mapping.md`）。
+  未命中资源走"按时间/大小"路径。多会话共享内容标记 `content_shared:true`。
 - `--media-only` 不解密通讯录与消息库：attach 目录以 md5 前缀展示，完全无需密钥。
 
 ### 清理（隔离式）
@@ -188,11 +190,11 @@ wxkit clean export-files --out ~/Downloads/微信归档                   # 聊�
 
 ### 媒体映射库密钥
 
-`--scope media` 覆盖 `message/message_resource.db`、`message/media_<N>.db`、`message/hardlink.db` 与 `message/message_fts.db`（视频/文件的会话归因依赖这些库，见 `docs/media-mapping.md`）：
+`--scope media` 覆盖 `message/message_resource.db`、`message/media_<N>.db`、`hardlink/hardlink.db` 与 `message/message_fts.db`——视频/文件的会话归因依赖资源库（抓取后 `storage` 自动启用，实测视频按字节归因 63%、聊天文件 70%，详见 `docs/media-mapping.md`）：
 
 ```sh
 wxkit keys sync --scope media              # 与 chat 一样需先退出微信
-wxkit db schema --db message/media_0.db --json
+wxkit db schema --db message/message_resource.db --json
 ```
 
 ## Scope 与参数说明

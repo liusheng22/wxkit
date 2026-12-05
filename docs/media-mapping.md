@@ -1,7 +1,8 @@
-# 媒体映射库探针（Phase 0 交付物）
+# 媒体映射库探针（Phase 0/3 交付物）
 
-> 状态：工具链已就绪（2026-12-05）；真实密钥抓取待用户在**微信完全退出**后执行一次。
-> 本文记录已确认的事实、抓取步骤与下一步 join 方案。
+> 状态：**已完成**（2026-12-05）。真实密钥已抓取（`keys sync --scope media`，4/4），
+> 映射已逆向并实装进 `wxkit storage` / `clean`（v0.3.0）。视频按字节归因率 63.3%、
+> 聊天文件 70.4%（本机 83.7GB 实测；按文件数计视频 91.6%）。
 
 ## 1. 背景
 
@@ -39,19 +40,52 @@ wxkit db schema --db message/hardlink.db --json
 抓取成功后 `wxkit storage chats` / `storage files` 的视频与聊天文件归因率将出现在
 `summary.attribution` 指标中（当前版本视频/文件固定走"时间/大小"清理路径，不依赖这些库）。
 
-## 4. 下一步（Phase 3 实现 join 前的确认清单）
+## 4. 已确认的映射（逆向结论，2026-12-05）
 
-1. 从 `media_*.db` / `message_resource.db` 表结构中定位映射键：
-   预期形如 `msg_id/local_id/svr_id ↔ 相对路径或文件名`；记录每表字段含义与样例行（脱敏）。
-2. 验证 `msg/video/<YYYY-MM>/<md5>.mp4` 中 `<md5>` 的语义（候选：cdn url 的 md5、
-   `MsgSvrID` 的 md5、media id 的 md5）——若可免 DB 归因则无需 join。
-3. 用 100 条抽样验证 join 命中率 ≥95% 后，把归因结果接入：
-   - `storage chats` 的 `video_bytes` / `file_bytes` 按会话拆分；
-   - `clean --chat` 对 `video` / `chat_file`（配合 export-files）生效；
-   - 新增 `summary.attribution_rate` 指标。
-4. `hardlink.db` 与本地 inode 统计交叉校验，完善"reclaimable"口径。
-5. 失败预案：若 join 不可行，维持现状（unattributed 桶 + 时间/大小清理），并在
-   `docs/plan-storage-cleanup.md` 的风险表记录结论。
+### 4.1 表结构与语义
+
+- `ChatName2Id(rowid, user_name)`：`Info.chat_id` 即本表 rowid（范围 1..1368 与 rowid 一致）。
+- `MessageResourceInfo`（106 万行）：`chat_id, message_id, message_local_id, message_svr_id, …,
+  packed_info`。**`packed_info` = protobuf `{2:{1:"<32位md5hex>"}}`，即资源文件的 md5**。
+- `MessageResourceDetail`（289 万行）：`message_id, type, size, create_time, status, data_index,
+  packed_info`。**文件类资源的 `packed_info` = `{1:{1:"文件名", 2:"显示名"}}`**；
+  `type` 为 `major<<16|minor` 编码（实测 (2,2) 为视频原件，minor=3 多为"文件"，其余语义未完全枚举——
+  实现采用"存在性验证"策略，不依赖 type 精确语义）。
+- `media_N.db`（与消息分片同分片）：`VoiceInfo(chat_name_id, create_time, local_id, svr_id,
+  voice_data BLOB, data_index)` —— **语音消息以 blob 存在库内**（磁盘无语音文件），属 `db_storage`，永不清理。
+- `status`：0=未下载/已清理引用，1=本地存在（1.05M 行）。实现不依赖 status（磁盘存在性即真值）。
+
+### 4.2 归因链路（已实装）
+
+```text
+磁盘文件名                → 资源库                        → 会话
+msg/video/<月>/<md5>.mp4   → Info.packed_info md5 相等      → chat_id → ChatName2Id.user_name
+msg/attach/<md5(会话)>/Img/<md5>{,_h,_t,_t_M}.dat → 同上（缩略图变体同 stem；中图另有独立 md5，
+   未命中时回退 attach 目录 md5 归因）
+msg/file/<月>/<文件名>      → Detail.packed_info 文件名      → message_id → Info → 会话
+Rec/<hash>/…              → 外层 attach 目录 md5 归因（无需资源库）
+```
+
+### 4.3 本机实测（83.7GB）
+
+| 指标 | 数值 |
+| --- | --- |
+| 视频归因（按字节） | 14.08GB / 22.26GB = **63.3%**（未归因多为更早期的视频/屏幕录制等） |
+| 聊天文件归因（按字节） | 10.29GB / 14.61GB = **70.4%** |
+| 磁盘视频按文件数命中 | 3357/3663 = **91.6%** |
+| 多会话共享内容（同 md5/文件名） | 150 个文件 |
+| 示例 | 单会话报告含视频+文件后：来佳阳 9.6GB → **16.03GB**（真实占用） |
+
+共享内容语义：同一 md5/文件名被多会话引用时，`storage files` 标记 `content_shared:true`，
+占用计入每个属主会话；`clean --chat` 清理该类文件默认保护（`shared-content` 跳过，
+`--include-shared` 解锁），时间窗批量清理不受限。
+
+## 5. 遗留与后续
+
+1. 视频按字节归因率 63% 的缺口：可尝试用 Detail.type 精确枚举 + `msg/video` 文件 mtime 回溯补齐。
+2. `hardlink.db` 位于 `hardlink/hardlink.db`（v0.3.0 已修正 scope 路径），密钥未抓取；
+   抓取后可与本地 inode 统计交叉校验。抓取方式同 §3（微信退出 + `keys sync --db hardlink/hardlink.db`）。
+3. Detail.type 全量语义枚举（便于报告给出更精确的资源类型）。
 
 ## 5. 本机基线数据（供回归对照）
 

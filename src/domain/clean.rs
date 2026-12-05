@@ -39,6 +39,8 @@ pub struct Candidate {
     pub nlink: u64,
     pub chat_username: Option<String>,
     pub chat_name: String,
+    /// 同一内容被多会话共享（md5/文件名级；清理影响所有会话）。
+    pub content_shared: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -85,6 +87,7 @@ pub fn select(
     book: &super::contact::ContactBook,
     selector: &Selector,
     now: i64,
+    resource: Option<&super::resource::ResourceIndex>,
 ) -> Result<Selection> {
     let mut groups = selector.groups.clone();
     if groups.is_empty() {
@@ -117,10 +120,9 @@ pub fn select(
         if !groups.contains(&group) {
             continue;
         }
-        let chat_username = class
-            .chat_md5
-            .as_ref()
-            .and_then(|md5| map.get(md5).cloned());
+        let owner_list = storage::owners(class, &rec.rel, &map, resource);
+        let content_shared = owner_list.len() > 1;
+        let chat_username = owner_list.first().cloned();
         let chat_name = chat_username
             .as_deref()
             .map(|u| book.name(u).to_string())
@@ -142,8 +144,15 @@ pub fn select(
             skip("shared-hardlink".to_string(), &mut skipped);
             continue;
         }
+        // 指定会话清理时，多会话共享的内容默认保护（时间窗批量清理不受限）。
+        if content_shared && !selector.chat.is_none() && !selector.include_shared {
+            shared_skipped += 1;
+            shared_skipped_bytes += rec.size;
+            skip("shared-content".to_string(), &mut skipped);
+            continue;
+        }
         if let Some(chat) = &selector.chat {
-            if chat_username.as_deref() != Some(chat.as_str()) {
+            if !owner_list.iter().any(|owner| owner == chat) {
                 skip("other-chat".to_string(), &mut skipped);
                 continue;
             }
@@ -176,6 +185,7 @@ pub fn select(
             nlink: rec.nlink,
             chat_username,
             chat_name,
+            content_shared,
         });
     }
     items.sort_by(|a, b| b.size.cmp(&a.size).then(a.rel.cmp(&b.rel)));

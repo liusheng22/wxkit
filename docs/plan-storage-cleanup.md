@@ -336,10 +336,13 @@ manifest 每行：`{v, action, account, orig_rel_path, quarantine_rel_path, size
 
 ### 未尽事项（按优先级）
 
-1. 真实 media 库密钥抓取 + join（Phase 3 核心，见 `docs/media-mapping.md` 步骤，需用户退出微信一次）。
-2. 孤儿检测（依赖 message_resource 引用集合，与上同源）。
+1. ~~真实 media 库密钥抓取 + join~~ **已完成（同日）**：密钥 4/4 抓取成功，映射逆向确认
+   （`Info.packed_info`={2:{1:md5}}、`Detail.packed_info`={1:{1:文件名}}、`chat_id`=ChatName2Id.rowid），
+   `resource.rs` 实装，视频按字节归因 63.3%、聊天文件 70.4%；详见 `docs/media-mapping.md` §4。
+2. 孤儿检测（引用集合即 `MessageResourceInfo`/`Detail`，工具已就绪）。
 3. `storage watch` 差分（两次盘点对比）与自动化巡检样例。
 4. 并行扫描、`--report html`、FTS/VACUUM 高级项、`wechat-storage-cleaner` skill（独立仓库）。
+5. 视频归因缺口补齐（mtime/Detail.type 精确枚举）；`hardlink.db` 密钥抓取与 inode 交叉校验。
 
 ## 13. Agent 使用场景目录（skill / Agent 生态设计输入）
 
