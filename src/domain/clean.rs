@@ -1,12 +1,16 @@
-use super::storage::{self, Group};
+use super::{
+    contact::ContactBook,
+    resource::ResourceIndex,
+    storage::{self, Group, Rec},
+};
 use crate::core::paths::{self, outside_source};
 use anyhow::{bail, ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::{BufWriter, IsTerminal, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -35,12 +39,19 @@ pub struct Candidate {
     pub kind: &'static str,
     pub size: u64,
     pub mtime: i64,
+    pub mtime_ns: u128,
+    pub ctime_ns: i128,
+    pub dev: u64,
+    pub ino: u64,
     pub date: String,
     pub nlink: u64,
     pub chat_username: Option<String>,
     pub chat_name: String,
+    pub owners: Vec<String>,
     /// 同一内容被多会话共享（md5/文件名级；清理影响所有会话）。
     pub content_shared: bool,
+    pub original_status: Option<&'static str>,
+    pub replacement_rel: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -60,12 +71,18 @@ pub struct Selection {
     pub reclaimable_bytes: u64,
     pub shared_skipped: u64,
     pub shared_skipped_bytes: u64,
+    pub summary: SelectionSummary,
+    #[serde(skip)]
+    thumbnail_chats: BTreeMap<String, BTreeMap<&'static str, FileTotals>>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Selector {
     pub groups: Vec<Group>,
-    pub chat: Option<String>,
+    pub chats: BTreeSet<String>,
+    pub chat_groups: BTreeMap<String, Vec<Group>>,
+    pub protected_chats: BTreeSet<String>,
     pub since: Option<i64>,
     pub until: Option<i64>,
     pub min_size: u64,
@@ -73,6 +90,44 @@ pub struct Selector {
     pub exts: Vec<String>,
     pub include_shared: bool,
     pub allow_recent: bool,
+    pub allow_unverified_thumbs: bool,
+    pub details: bool,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct FileTotals {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+impl FileTotals {
+    fn add(&mut self, bytes: u64) {
+        self.files += 1;
+        self.bytes += bytes;
+    }
+}
+
+#[derive(Serialize)]
+pub struct ChatSummary {
+    pub username: String,
+    pub display_name: String,
+    pub is_group: bool,
+    pub same_name: bool,
+    pub files: u64,
+    pub bytes: u64,
+    pub by_kind: BTreeMap<&'static str, FileTotals>,
+    pub thumbnails_by_status: BTreeMap<&'static str, FileTotals>,
+}
+
+#[derive(Default, Serialize)]
+pub struct SelectionSummary {
+    pub chats: Vec<ChatSummary>,
+    pub by_kind: BTreeMap<&'static str, FileTotals>,
+    pub unassigned: BTreeMap<&'static str, FileTotals>,
+    pub shared: BTreeMap<&'static str, FileTotals>,
+    pub skipped_by_reason: BTreeMap<&'static str, FileTotals>,
+    pub thumbnails_by_status: BTreeMap<&'static str, FileTotals>,
+    pub read_errors: u64,
 }
 
 pub fn in_cleanable_scope(rel: &str) -> bool {
@@ -81,124 +136,486 @@ pub fn in_cleanable_scope(rel: &str) -> bool {
         .any(|prefix| rel.starts_with(prefix))
 }
 
+/// 同目录、同资源名的原件或高清版本才算可确认的替代文件。
+pub fn thumbnail_replacement_paths(rel: &str, kind: &str) -> Vec<(String, &'static str)> {
+    match kind {
+        "img_thumb" | "thumb_m" => rel
+            .strip_suffix(if kind == "img_thumb" {
+                "_t.dat"
+            } else {
+                "_t_M.dat"
+            })
+            .map(|stem| {
+                vec![
+                    (format!("{stem}.dat"), "local-original"),
+                    (format!("{stem}_h.dat"), "local-alternative"),
+                ]
+            })
+            .unwrap_or_default(),
+        "video_thumb" => rel
+            .strip_suffix("_thumb.jpg")
+            .or_else(|| rel.strip_suffix("_thumb.png"))
+            .map(|stem| vec![(format!("{stem}.mp4"), "local-original")])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn scope_file(account_root: &Path, rel: &str) -> Option<fs::Metadata> {
+    if !in_cleanable_scope(rel)
+        || rel
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        || rel.contains(['\\', ':'])
+    {
+        return None;
+    }
+    let path = account_root.join(rel);
+    if path.canonicalize().ok()? != path {
+        return None;
+    }
+    let meta = path.symlink_metadata().ok()?;
+    meta.is_file().then_some(meta)
+}
+
+/// 复核同名替代文件存在、非空且位于已解析的账号目录内。
+pub fn valid_replacement(account_root: &Path, replacement_rel: &str) -> bool {
+    scope_file(account_root, replacement_rel).is_some_and(|meta| meta.len() > 0)
+}
+
+fn note_skip(
+    summary: &mut SelectionSummary,
+    skipped: &mut Vec<Skip>,
+    details: bool,
+    file: &Rec,
+    kind: &'static str,
+    reason: &'static str,
+) {
+    summary
+        .skipped_by_reason
+        .entry(reason)
+        .or_default()
+        .add(file.size);
+    if details {
+        skipped.push(Skip {
+            rel: file.rel.clone(),
+            kind,
+            reason: reason.to_string(),
+        });
+    }
+}
+
+impl Selection {
+    fn refresh_totals(&mut self, book: &ContactBook) {
+        self.total_files = self.items.len() as u64;
+        self.total_bytes = 0;
+        self.reclaimable_bytes = 0;
+        self.summary.by_kind.clear();
+        let mut name_counts = HashMap::<&str, usize>::new();
+        for username in book.usernames() {
+            *name_counts.entry(book.name(username)).or_default() += 1;
+        }
+        let new_chat = |username: &str| {
+            let name = book.name(username);
+            ChatSummary {
+                username: username.to_string(),
+                display_name: name.to_string(),
+                is_group: username.ends_with("@chatroom"),
+                same_name: name_counts.get(name).is_some_and(|count| *count > 1),
+                files: 0,
+                bytes: 0,
+                by_kind: BTreeMap::new(),
+                thumbnails_by_status: self
+                    .thumbnail_chats
+                    .get(username)
+                    .cloned()
+                    .unwrap_or_default(),
+            }
+        };
+        let mut chats: BTreeMap<_, _> = self
+            .thumbnail_chats
+            .keys()
+            .map(|username| (username.as_str(), new_chat(username)))
+            .collect();
+        for item in &self.items {
+            self.total_bytes += item.size;
+            if item.nlink <= 1 {
+                self.reclaimable_bytes += item.size;
+            }
+            self.summary
+                .by_kind
+                .entry(item.kind)
+                .or_default()
+                .add(item.size);
+            if let Some(username) = item
+                .chat_username
+                .as_deref()
+                .filter(|_| !item.content_shared && item.nlink <= 1)
+            {
+                let chat = chats.entry(username).or_insert_with(|| new_chat(username));
+                chat.files += 1;
+                chat.bytes += item.size;
+                chat.by_kind.entry(item.kind).or_default().add(item.size);
+            }
+        }
+        self.summary.chats = chats.into_values().collect();
+        self.summary
+            .chats
+            .sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.username.cmp(&b.username)));
+    }
+
+    /// 保存清单只允许原先批准的身份与会话归属继续执行。
+    pub fn retain_approved(
+        &mut self,
+        book: &ContactBook,
+        details: bool,
+        mut keep: impl FnMut(&Candidate) -> bool,
+    ) {
+        self.items.retain(|item| {
+            if keep(item) {
+                return true;
+            }
+            self.summary
+                .skipped_by_reason
+                .entry("plan-changed")
+                .or_default()
+                .add(item.size);
+            if details {
+                self.skipped.push(Skip {
+                    rel: item.rel.clone(),
+                    kind: item.kind,
+                    reason: "plan-changed".to_string(),
+                });
+            }
+            false
+        });
+        self.refresh_totals(book);
+    }
+}
+
 /// 从文件系统遍历构造清理候选。窗口类组必须显式给出 --chat 或 --before。
 pub fn select(
     account_root: &Path,
-    book: &super::contact::ContactBook,
+    book: &ContactBook,
     selector: &Selector,
     now: i64,
-    resource: Option<&super::resource::ResourceIndex>,
+    resource: Option<&ResourceIndex>,
 ) -> Result<Selection> {
-    let mut groups = selector.groups.clone();
-    if groups.is_empty() {
-        groups = storage::SUGGESTED.to_vec();
-    }
-    for group in &groups {
-        if group.needs_window() && selector.chat.is_none() && selector.until.is_none() {
-            bail!(
-                "{group:?} 类内容需要同时指定 --chat 或 --before 才能清理（防止误删全量）；\
-                低风险建议集（thumb/img_hd/cache/temp）无需窗口条件"
-            );
+    let walked = storage::walk(account_root)?;
+    let replacements: HashSet<&str> = walked
+        .recs
+        .iter()
+        .filter(|rec| {
+            rec.size > 0
+                && rec
+                    .class
+                    .as_ref()
+                    .is_some_and(|class| matches!(class.kind, "img_orig" | "img_hd" | "video"))
+        })
+        .map(|rec| rec.rel.as_str())
+        .collect();
+    let mut selection =
+        select_records(&walked.recs, book, selector, now, resource, false, |rel| {
+            replacements.contains(rel)
+        })?;
+    selection.summary.read_errors = walked.read_errors;
+    Ok(selection)
+}
+
+/// 执行保存清单前只读取已批准的路径及其替代文件。
+pub fn select_paths<'a>(
+    account_root: &Path,
+    book: &ContactBook,
+    selector: &Selector,
+    now: i64,
+    resource: Option<&ResourceIndex>,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<Selection> {
+    let account_root = account_root.canonicalize()?;
+    let mut missing = Vec::new();
+    let records: Vec<_> = paths
+        .into_iter()
+        .filter_map(|rel| {
+            if let Some(meta) = scope_file(&account_root, rel) {
+                Some(storage::record(rel.to_string(), &meta))
+            } else {
+                missing.push(rel);
+                None
+            }
+        })
+        .collect();
+    let mut selection = select_records(&records, book, selector, now, resource, true, |rel| {
+        valid_replacement(&account_root, rel)
+    })?;
+    if !missing.is_empty() {
+        selection.summary.skipped_by_reason.insert(
+            "plan-missing-or-invalid",
+            FileTotals {
+                files: missing.len() as u64,
+                bytes: 0,
+            },
+        );
+        if selector.details {
+            selection
+                .skipped
+                .extend(missing.into_iter().map(|rel| Skip {
+                    rel: rel.to_string(),
+                    kind: storage::classify(rel).map_or("unknown", |class| class.kind),
+                    reason: "plan-missing-or-invalid".to_string(),
+                }));
         }
     }
+    Ok(selection)
+}
+
+fn select_records(
+    records: &[Rec],
+    book: &ContactBook,
+    selector: &Selector,
+    now: i64,
+    resource: Option<&ResourceIndex>,
+    approved_only: bool,
+    replacement_exists: impl Fn(&str) -> bool,
+) -> Result<Selection> {
+    let scoped = !selector.chats.is_empty() || !selector.chat_groups.is_empty();
+    let global_groups = if selector.chats.is_empty() && scoped {
+        Vec::new()
+    } else if selector.groups.is_empty() {
+        storage::SUGGESTED.to_vec()
+    } else {
+        selector.groups.clone()
+    };
+    let mut groups = global_groups.clone();
+    for group in selector.chat_groups.values().flatten() {
+        if !groups.contains(group) {
+            groups.push(*group);
+        }
+    }
+    for group in &groups {
+        if group.needs_window() && !scoped && selector.until.is_none() {
+            bail!("{group:?} 类内容需要指定 --chat 或 --before 才能清理（防止误删全量）");
+        }
+    }
+    let owner_selected = |owner: &str, group| {
+        if let Some(groups) = selector.chat_groups.get(owner) {
+            groups.contains(&group)
+        } else {
+            selector.chats.contains(owner) && global_groups.contains(&group)
+        }
+    };
     let map = storage::md5_map(book);
-    let walked = storage::walk(account_root)?;
+    let mut summary = SelectionSummary::default();
+    let mut thumbnail_chats: BTreeMap<String, BTreeMap<&'static str, FileTotals>> = BTreeMap::new();
     let mut items = Vec::new();
     let mut skipped = Vec::new();
-    let mut total_files = 0u64;
-    let mut total_bytes = 0u64;
-    let mut reclaimable_bytes = 0u64;
-    let mut shared_skipped = 0u64;
-    let mut shared_skipped_bytes = 0u64;
-    for rec in &walked.recs {
+    let mut shared_skipped = FileTotals::default();
+    let mut moving = HashSet::new();
+    let is_thumbnail = |rec: &Rec| {
+        rec.class
+            .as_ref()
+            .is_some_and(|class| matches!(class.kind, "img_thumb" | "thumb_m" | "video_thumb"))
+    };
+    // 先确定将移动的原件，供后续缩略图匹配时排除。
+    let ordered = records
+        .iter()
+        .filter(|rec| !is_thumbnail(rec))
+        .chain(records.iter().filter(|rec| is_thumbnail(rec)));
+    for rec in ordered {
         let Some(class) = rec.class.as_ref() else {
+            if approved_only {
+                note_skip(
+                    &mut summary,
+                    &mut skipped,
+                    selector.details,
+                    rec,
+                    "unknown",
+                    "plan-no-longer-eligible",
+                );
+            }
             continue;
         };
         let Some(group) = storage::group_of(class.kind) else {
-            continue;
-        };
-        if !groups.contains(&group) {
-            continue;
-        }
-        let owner_list = storage::owners(class, &rec.rel, &map, resource);
-        let content_shared = owner_list.len() > 1;
-        let chat_username = owner_list.first().cloned();
-        let chat_name = chat_username
-            .as_deref()
-            .map(|u| book.name(u).to_string())
-            .unwrap_or_else(|| "未归因".to_string());
-        let skip = |reason: String, skipped: &mut Vec<Skip>| {
-            skipped.push(Skip {
-                rel: rec.rel.clone(),
-                kind: class.kind,
-                reason,
-            });
-        };
-        if !selector.allow_recent && now - rec.mtime < RECENT_WINDOW_SECS {
-            skip("recent-24h".to_string(), &mut skipped);
-            continue;
-        }
-        if rec.nlink > 1 && !selector.include_shared {
-            shared_skipped += 1;
-            shared_skipped_bytes += rec.size;
-            skip("shared-hardlink".to_string(), &mut skipped);
-            continue;
-        }
-        // 指定会话清理时，多会话共享的内容默认保护（时间窗批量清理不受限）。
-        if content_shared && selector.chat.is_some() && !selector.include_shared {
-            shared_skipped += 1;
-            shared_skipped_bytes += rec.size;
-            skip("shared-content".to_string(), &mut skipped);
-            continue;
-        }
-        if let Some(chat) = &selector.chat {
-            if !owner_list.iter().any(|owner| owner == chat) {
-                skip("other-chat".to_string(), &mut skipped);
-                continue;
+            if approved_only {
+                note_skip(
+                    &mut summary,
+                    &mut skipped,
+                    selector.details,
+                    rec,
+                    class.kind,
+                    "plan-no-longer-eligible",
+                );
             }
-        }
-        if selector.since.is_some_and(|since| rec.mtime < since)
+            continue;
+        };
+        if !groups.contains(&group)
+            || !in_cleanable_scope(&rec.rel)
+            || selector.since.is_some_and(|since| rec.mtime < since)
             || selector.until.is_some_and(|until| rec.mtime > until)
             || rec.size < selector.min_size
             || selector.max_size.is_some_and(|max| rec.size > max)
+            || (!selector.exts.is_empty()
+                && !selector
+                    .exts
+                    .iter()
+                    .any(|ext| ext.eq_ignore_ascii_case(&storage::ext_of(&rec.rel))))
         {
+            if approved_only {
+                note_skip(
+                    &mut summary,
+                    &mut skipped,
+                    selector.details,
+                    rec,
+                    class.kind,
+                    "plan-no-longer-eligible",
+                );
+            }
             continue;
         }
-        if !selector.exts.is_empty()
-            && !selector
-                .exts
+
+        let owners = storage::owners(class, &rec.rel, &map, resource);
+        let dir_owner = class.chat_md5.as_ref().and_then(|md5| map.get(md5));
+        let shared = owners.len() > 1 || rec.nlink > 1;
+        let unassigned = owners.is_empty();
+        if shared {
+            summary.shared.entry(class.kind).or_default().add(rec.size);
+        }
+        if unassigned {
+            summary
+                .unassigned
+                .entry(class.kind)
+                .or_default()
+                .add(rec.size);
+        }
+
+        let reason = if owners
+            .iter()
+            .chain(dir_owner)
+            .any(|owner| selector.protected_chats.contains(owner))
+        {
+            Some("protected-chat")
+        } else if dir_owner.is_some_and(|owner| !owners.contains(owner)) {
+            Some("conflicting-chat")
+        } else if unassigned && (scoped || !selector.protected_chats.is_empty()) {
+            Some("unassigned-chat")
+        } else if scoped && !owners.iter().any(|owner| owner_selected(owner, group)) {
+            Some("other-chat")
+        } else if !selector.allow_recent && now.saturating_sub(rec.mtime) < RECENT_WINDOW_SECS {
+            Some("recent-24h")
+        } else if rec.nlink > 1
+            && (!selector.include_shared || !selector.protected_chats.is_empty())
+        {
+            Some("shared-hardlink")
+        } else if owners.len() > 1
+            && (!selector.include_shared
+                || (scoped && !owners.iter().all(|owner| owner_selected(owner, group))))
+        {
+            Some("shared-content")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            if matches!(reason, "shared-hardlink" | "shared-content") {
+                shared_skipped.add(rec.size);
+            }
+            note_skip(
+                &mut summary,
+                &mut skipped,
+                selector.details,
+                rec,
+                class.kind,
+                reason,
+            );
+            continue;
+        }
+
+        let (mut original_status, mut replacement_rel) = (None, None);
+        if group == Group::Thumb {
+            let alternatives = thumbnail_replacement_paths(&rec.rel, class.kind);
+            let status = if let Some((rel, status)) = alternatives
                 .iter()
-                .any(|e| e.eq_ignore_ascii_case(&storage::ext_of(&rec.rel)))
-        {
-            continue;
+                .find(|(rel, _)| !moving.contains(rel.as_str()) && replacement_exists(rel))
+            {
+                replacement_rel = Some(rel.clone());
+                *status
+            } else if alternatives.is_empty() {
+                "unrecognized-thumbnail"
+            } else if alternatives
+                .iter()
+                .any(|(rel, _)| moving.contains(rel.as_str()))
+            {
+                "replacement-also-selected"
+            } else {
+                "no-local-original"
+            };
+            original_status = Some(status);
+            summary
+                .thumbnails_by_status
+                .entry(status)
+                .or_default()
+                .add(rec.size);
+            if let [owner] = owners.as_slice() {
+                thumbnail_chats
+                    .entry(owner.clone())
+                    .or_default()
+                    .entry(status)
+                    .or_default()
+                    .add(rec.size);
+            }
+            if replacement_rel.is_none() && !selector.allow_unverified_thumbs {
+                note_skip(
+                    &mut summary,
+                    &mut skipped,
+                    selector.details,
+                    rec,
+                    class.kind,
+                    status,
+                );
+                continue;
+            }
+        } else if matches!(class.kind, "img_orig" | "img_hd" | "video") {
+            moving.insert(rec.rel.as_str());
         }
-        total_files += 1;
-        total_bytes += rec.size;
-        // 释放量口径：硬链接组未整组选择时按 0 计（其它链接仍占空间）。
-        reclaimable_bytes += if rec.nlink > 1 { 0 } else { rec.size };
+
+        let chat_username = owners.first().cloned();
+        let chat_name = chat_username
+            .as_deref()
+            .map_or("未归属", |username| book.name(username))
+            .to_string();
         items.push(Candidate {
             rel: rec.rel.clone(),
             kind: class.kind,
             size: rec.size,
             mtime: rec.mtime,
+            mtime_ns: rec.mtime_ns,
+            ctime_ns: rec.ctime_ns,
+            dev: rec.dev,
+            ino: rec.ino,
             date: storage::date_string(rec.mtime),
             nlink: rec.nlink,
             chat_username,
             chat_name,
-            content_shared,
+            content_shared: owners.len() > 1,
+            owners,
+            original_status,
+            replacement_rel,
         });
     }
+
     items.sort_by(|a, b| b.size.cmp(&a.size).then(a.rel.cmp(&b.rel)));
-    Ok(Selection {
+    let mut selection = Selection {
         groups,
         items,
         skipped,
-        total_files,
-        total_bytes,
-        reclaimable_bytes,
-        shared_skipped,
-        shared_skipped_bytes,
-    })
+        total_files: 0,
+        total_bytes: 0,
+        reclaimable_bytes: 0,
+        shared_skipped: shared_skipped.files,
+        shared_skipped_bytes: shared_skipped.bytes,
+        summary,
+        thumbnail_chats,
+    };
+    selection.refresh_totals(book);
+    Ok(selection)
 }
 
 fn batch_id() -> String {
@@ -308,6 +725,9 @@ pub struct RunReport {
     pub batch: String,
     pub moved: u64,
     pub moved_bytes: u64,
+    pub isolated_bytes: u64,
+    pub released_bytes: u64,
+    pub resumed: bool,
     pub reclaimable_bytes: u64,
     pub skipped: Vec<Skip>,
     pub dirs_removed: Vec<String>,
@@ -316,6 +736,9 @@ pub struct RunReport {
 }
 
 fn open_journal(path: &Path) -> Result<File> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(meta.is_file(), "执行日志路径无效");
+    }
     fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -347,9 +770,11 @@ pub fn create_batch(
     selection: &Selection,
 ) -> Result<Batch> {
     let id = batch_id();
-    let dir = quarantine.join(wxid).join(&id);
-    ensure!(!dir.try_exists().unwrap_or(false), "批次目录已存在");
-    fs::create_dir_all(&dir)?;
+    ensure!(safe_component(wxid), "账号目录名无效");
+    let account_dir = quarantine.join(wxid);
+    ensure_real_dirs(quarantine, Path::new(wxid))?;
+    let dir = account_dir.join(&id);
+    fs::create_dir(&dir).context("无法新建隔离批次目录")?;
     let manifest_path = dir.join("manifest.jsonl");
     let file = fs::OpenOptions::new()
         .write(true)
@@ -362,7 +787,7 @@ pub fn create_batch(
     }
     let mut writer = BufWriter::new(&file);
     let meta = json!({
-        "type": "meta", "v": 1, "batch": id, "wxid": wxid,
+        "type": "meta", "v": 2, "batch": id, "wxid": wxid,
         "root": account_root.to_string_lossy(),
         "created_at": crate::core::paths::now(),
         "planned": selection.items.len(),
@@ -374,6 +799,11 @@ pub fn create_batch(
             "type": "entry", "id": index, "rel": candidate.rel, "kind": candidate.kind,
             "size": candidate.size, "mtime": candidate.mtime, "nlink": candidate.nlink,
             "chat": candidate.chat_username,
+            "identity": {
+                "dev": candidate.dev, "ino": candidate.ino,
+                "mtime_ns": candidate.mtime_ns, "ctime_ns": candidate.ctime_ns,
+            },
+            "replacement_rel": candidate.replacement_rel,
         });
         writeln!(writer, "{entry}")?;
     }
@@ -381,6 +811,12 @@ pub fn create_batch(
     writer.get_ref().sync_data()?;
     drop(writer);
     write_batch_json(&dir, &id, wxid, account_root, quarantine, selection)?;
+    #[cfg(unix)]
+    {
+        // 让目录项与已同步的清单文件一起落盘。
+        File::open(&dir)?.sync_all()?;
+        File::open(&account_dir)?.sync_all()?;
+    }
     Ok(Batch {
         id,
         dir,
@@ -397,7 +833,7 @@ fn write_batch_json(
     selection: &Selection,
 ) -> Result<()> {
     let value = json!({
-        "v": 1, "batch": id, "wxid": wxid,
+        "v": 2, "batch": id, "wxid": wxid,
         "root": account_root.to_string_lossy(),
         "quarantine": quarantine.to_string_lossy(),
         "created_at": crate::core::paths::now(),
@@ -416,172 +852,245 @@ fn write_new(path: PathBuf, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// 逐文件复核后 rename 到隔离区。致命错误回滚整批；单文件软失败跳过并记录。
-pub fn execute(
+/// 逐文件复核并移动到隔离区。初次执行和续跑都使用同一份持久化清单。
+pub fn execute(account_root: &Path, batch: &Batch, hash: bool) -> Result<RunReport> {
+    let meta = require_running_batch(account_root, &batch.dir)?;
+    update_batch_fields(&batch.dir, |value| value["hash"] = json!(hash))?;
+    execute_batch(account_root, &batch.dir, &meta, hash, false)
+}
+
+pub fn resume(account_root: &Path, batch_dir: &Path) -> Result<RunReport> {
+    let meta = require_running_batch(account_root, batch_dir)?;
+    let hash = match meta["hash"].as_bool() {
+        Some(hash) => hash,
+        None => !journal_digests(batch_dir)?.is_empty(),
+    };
+    execute_batch(account_root, batch_dir, &meta, hash, true)
+}
+
+fn require_running_batch(account_root: &Path, batch_dir: &Path) -> Result<Value> {
+    let meta = read_batch_json(batch_dir)?;
+    ensure!(meta["status"] == "running", "批次不处于可续跑状态");
+    let recorded = meta["root"].as_str().context("批次缺少 root")?;
+    ensure!(
+        paths::resolve(Path::new(recorded))? == paths::resolve(account_root)?,
+        "批次的微信账号目录与当前账号不一致"
+    );
+    Ok(meta)
+}
+
+fn execute_batch(
     account_root: &Path,
-    batch: &Batch,
-    selection: &Selection,
+    batch_dir: &Path,
+    batch: &Value,
     hash: bool,
+    resuming: bool,
 ) -> Result<RunReport> {
     let account_root = paths::resolve(account_root)?;
-    let journal_file = open_journal(&batch.dir.join("journal.jsonl"))?;
+    let batch_dir = batch_dir.canonicalize()?;
+    let entries = read_entries(&batch_dir)?;
+    let batch_id = batch["batch"].as_str().context("批次缺少 ID")?;
+    let planned_bytes = entries
+        .iter()
+        .try_fold(0u64, |bytes, entry| bytes.checked_add(entry.size));
+    ensure!(
+        batch["planned"].as_u64() == Some(entries.len() as u64)
+            && planned_bytes.is_some()
+            && batch["planned_bytes"].as_u64() == planned_bytes,
+        "批次与清单的文件数或字节数不一致"
+    );
+    let journal_file = open_journal(&batch_dir.join("journal.jsonl"))?;
     let mut journal = BufWriter::new(&journal_file);
     let mut moved = 0u64;
     let mut moved_bytes = 0u64;
     let mut reclaimable = 0u64;
-    let mut skipped: Vec<Skip> = Vec::new();
-
-    let mut moved_entries: Vec<(usize, String)> = Vec::new();
+    let mut skipped = Vec::new();
+    let show_progress = std::io::stderr().is_terminal() && entries.len() >= 20_000;
+    let mut moved_entries = Vec::new();
 
     macro_rules! fatal {
         ($reason:expr) => {{
             let _ = journal.flush();
             let _ = journal_file.sync_all();
-            let reason: String = ($reason).into();
-            let _ = fatal_rollback(
-                &batch.dir,
-                &account_root,
-                &mut moved_entries,
-                reason.as_str(),
+            let reason = $reason;
+            let failures = fatal_rollback(
+                &batch_dir, &account_root, &mut moved_entries, &reason, resuming,
             );
-            bail!("清理已中止并回滚：{reason}")
+            if !failures.is_empty() {
+                bail!("清理已中止，部分文件回滚失败：{reason}，请核对批次 {batch_id}");
+            }
+            bail!("清理已中止并回滚本次移动：{reason}");
         }};
     }
 
-    for (id, candidate) in selection.items.iter().enumerate() {
-        let rel = candidate.rel.as_str();
-        // 1) plan 漂移防护：路径必须仍分类出同一种类并在白名单内。
-        let Some(class) = storage::classify(rel) else {
-            fatal!("分类失败")
-        };
-        if class.kind != candidate.kind || !in_cleanable_scope(rel) {
-            fatal!("种类或范围校验失败")
+    for entry in &entries {
+        if show_progress && entry.id > 0 && entry.id.is_multiple_of(20_000) {
+            eprintln!(
+                "微信清理中：已处理 {}/{} 个文件，已隔离 {moved} 个",
+                entry.id,
+                entries.len()
+            );
         }
-        // 2) 真实路径围栏：逐段解析，杜绝 symlink/.. 逃逸。
-        let origin = account_root.join(rel);
-        let Ok(resolved_origin) = paths::resolve(&origin) else {
-            fatal!("路径解析失败")
-        };
-        if !resolved_origin.starts_with(&account_root) {
-            fatal!("路径逃逸")
-        }
-        // 3) lstat 复核：与 plan 时的 size/mtime 一致才移动。
-        let Ok(meta) = fs::symlink_metadata(win_long(&resolved_origin)) else {
+        let kind = storage::classify(&entry.rel)
+            .context("清单文件类型无效")?
+            .kind;
+        let mut skip = |reason: &str| -> Result<()> {
             skipped.push(Skip {
-                rel: rel.to_string(),
-                kind: candidate.kind,
-                reason: "vanished".into(),
+                rel: entry.rel.clone(),
+                kind,
+                reason: reason.into(),
             });
-            log_skip(&mut journal, id, "vanished")?;
+            log_skip(&mut journal, entry.id, reason)
+        };
+        let origin = account_root.join(&entry.rel);
+        let target = batch_dir.join(&entry.rel);
+        let origin_meta = match batch_file(&origin) {
+            Ok(meta) => meta,
+            Err(_) => {
+                skip("unsafe-source")?;
+                continue;
+            }
+        };
+        let target_meta = match batch_file(&target) {
+            Ok(meta) => meta,
+            Err(_) => {
+                skip("unsafe-quarantine-path")?;
+                continue;
+            }
+        };
+        if let Some(meta) = target_meta {
+            if resuming && entry.matches(&meta, true) {
+                moved += 1;
+                moved_bytes += entry.size;
+                if entry.nlink <= 1 {
+                    reclaimable += entry.size;
+                }
+                if origin_meta.is_some() {
+                    // 微信可能重建了同路径文件。保留原位和已隔离的两份数据。
+                    skip("quarantine-conflict")?;
+                }
+            } else {
+                skip("quarantine-conflict")?;
+            }
+            continue;
+        }
+        let Some(meta) = origin_meta else {
+            skip("vanished")?;
             continue;
         };
         if is_placeholder(&meta) {
-            skipped.push(Skip {
-                rel: rel.to_string(),
-                kind: candidate.kind,
-                reason: "cloud-placeholder".into(),
-            });
-            log_skip(&mut journal, id, "cloud-placeholder")?;
+            skip("cloud-placeholder")?;
             continue;
         }
-        if meta.len() != candidate.size {
-            fatal!("文件大小与计划不一致")
-        }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or_default();
-        if mtime != candidate.mtime {
-            fatal!("文件修改时间与计划不一致")
-        }
-        // 4) 隔离区目标。
-        let target = batch.dir.join(rel);
-        if target.try_exists().unwrap_or(false) {
-            skipped.push(Skip {
-                rel: rel.to_string(),
-                kind: candidate.kind,
-                reason: "quarantine-conflict".into(),
-            });
-            log_skip(&mut journal, id, "quarantine-conflict")?;
+        if !entry.matches(&meta, false) {
+            skip("changed-since-plan")?;
             continue;
         }
-        if let Some(parent) = target.parent() {
-            if fs::create_dir_all(parent).is_err() {
-                skipped.push(Skip {
-                    rel: rel.to_string(),
-                    kind: candidate.kind,
-                    reason: "quarantine-mkdir".into(),
-                });
-                log_skip(&mut journal, id, "quarantine-mkdir")?;
+        if let Some(replacement) = &entry.replacement_rel {
+            if !valid_replacement(&account_root, replacement) {
+                skip("replacement-vanished")?;
                 continue;
             }
         }
-        let digest = hash.then(|| sha256_hex(&resolved_origin).ok()).flatten();
-        // 5) 先记 pending 再 rename：崩溃时 restore/verify 依据"两侧谁存在"判定。
-        let entry = json!({
-            "type": "entry", "id": id, "rel": rel, "kind": candidate.kind,
-            "size": candidate.size, "mtime": mtime, "nlink": candidate.nlink,
-            "sha256": digest,
+        let parent = Path::new(&entry.rel)
+            .parent()
+            .context("清单路径缺少父目录")?;
+        if ensure_real_dirs(&batch_dir, parent).is_err() {
+            skip("quarantine-mkdir")?;
+            continue;
+        }
+        let digest = if hash {
+            match sha256_hex(&origin) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    skip("hash-failed")?;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        // 位置对账使用已同步的 manifest。哈希由本次计算，在移动前同步。
+        let event = json!({
+            "type": "entry", "id": entry.id, "rel": entry.rel, "kind": kind,
+            "size": entry.size, "mtime": entry.mtime, "nlink": entry.nlink, "sha256": digest,
         });
-        writeln!(journal, "{entry}")?;
-        journal.flush()?;
-        let _ = journal_file.sync_data();
-        match fs::rename(win_long(&resolved_origin), win_long(&target)) {
+        if let Err(error) = writeln!(journal, "{event}") {
+            fatal!(format!("写入执行日志失败: {error}"));
+        }
+        if hash {
+            if let Err(error) = journal.flush().and_then(|()| journal_file.sync_data()) {
+                fatal!(format!("同步文件哈希失败: {error}"));
+            }
+        }
+        match fs::rename(win_long(&origin), win_long(&target)) {
             Ok(()) => {
                 moved += 1;
-                moved_bytes += candidate.size;
-                reclaimable += if candidate.nlink > 1 {
-                    0
-                } else {
-                    candidate.size
-                };
-                moved_entries.push((id, rel.to_string()));
+                moved_bytes += entry.size;
+                if entry.nlink <= 1 {
+                    reclaimable += entry.size;
+                }
+                moved_entries.push(entry.rel.clone());
             }
             Err(error) => match soft_reason(&error) {
                 Some(reason) => {
                     skipped.push(Skip {
-                        rel: rel.to_string(),
-                        kind: candidate.kind,
+                        rel: entry.rel.clone(),
+                        kind,
                         reason: reason.clone(),
                     });
-                    log_skip(&mut journal, id, &reason)?;
+                    log_skip(&mut journal, entry.id, &reason)?;
                 }
                 None => fatal!(format!("rename 失败: {error}")),
             },
         }
     }
-    // 6) 清理腾空的目录（向上直到白名单根），并记录。
-    let dirs_removed: Vec<String> = prune_empty_dirs(&account_root, selection);
+    let dirs_removed = prune_empty_dirs(&account_root, &entries);
     for rel in &dirs_removed {
         let line = json!({"type": "dir", "rel": rel});
         writeln!(journal, "{line}")?;
     }
     journal.flush()?;
     journal_file.sync_all()?;
-    update_batch_fields(&batch.dir, |value| {
+    update_batch_fields(&batch_dir, |value| {
         value["status"] = json!("done");
         value["moved"] = json!(moved);
         value["moved_bytes"] = json!(moved_bytes);
+        value["isolated_bytes"] = json!(moved_bytes);
+        value["released_bytes"] = json!(0);
         value["reclaimable_bytes"] = json!(reclaimable);
         value["skipped"] = json!(skipped.len());
-        value["finished_at"] = json!(crate::core::paths::now());
+        value["finished_at"] = json!(paths::now());
     })?;
-    let quarantine_display = batch.dir.parent().and_then(Path::parent).map_or_else(
-        || batch.dir.to_string_lossy().to_string(),
-        |p| p.to_string_lossy().to_string(),
-    );
+    let quarantine_display = batch_dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(&batch_dir);
     Ok(RunReport {
-        batch: batch.id.clone(),
+        batch: batch_id.to_string(),
         moved,
         moved_bytes,
+        isolated_bytes: moved_bytes,
+        released_bytes: 0,
+        resumed: resuming,
         reclaimable_bytes: reclaimable,
         skipped,
         dirs_removed,
-        quarantined_at: quarantine_display,
+        quarantined_at: quarantine_display.to_string_lossy().into_owned(),
         status: "done".to_string(),
     })
+}
+
+/// 只读取清单中原路径上的普通文件。遇到符号链接或路径解析漂移则拒绝。
+fn batch_file(path: &Path) -> Result<Option<fs::Metadata>> {
+    let meta = match fs::symlink_metadata(win_long(path)) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(meta.is_file(), "清单路径不是普通文件");
+    ensure!(win_long(path).canonicalize()? == path, "清单路径包含重定向");
+    Ok(Some(meta))
 }
 
 fn update_batch_fields(dir: &Path, patch: impl FnOnce(&mut Value)) -> Result<()> {
@@ -629,17 +1138,16 @@ fn log_skip(writer: &mut impl Write, id: usize, reason: &str) -> Result<()> {
     Ok(())
 }
 
-type MovedEntry = (usize, String);
-
-/// 致命错误：逆向回滚本批已移动文件，批次标记 aborted。
+/// 致命错误后只回滚当前进程移动的文件。续跑已有的隔离文件仍可恢复。
 fn fatal_rollback(
     batch_dir: &Path,
     account_root: &Path,
-    moved_entries: &mut Vec<MovedEntry>,
+    moved_entries: &mut Vec<String>,
     reason: &str,
+    resuming: bool,
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    for (_, rel) in moved_entries.drain(..).rev() {
+    for rel in moved_entries.drain(..).rev() {
         let target = batch_dir.join(&rel);
         let origin = account_root.join(&rel);
         if !target.try_exists().unwrap_or(false) {
@@ -662,7 +1170,11 @@ fn fatal_rollback(
         }
     }
     let _ = update_batch_fields(batch_dir, |value| {
-        value["status"] = json!("aborted");
+        value["status"] = json!(if resuming || !failures.is_empty() {
+            "running"
+        } else {
+            "aborted"
+        });
         value["aborted_reason"] = json!(reason);
         value["finished_at"] = json!(crate::core::paths::now());
     });
@@ -670,9 +1182,8 @@ fn fatal_rollback(
 }
 
 /// 从移动条目的父目录自底向上清理空目录。
-fn prune_empty_dirs(account_root: &Path, selection: &Selection) -> Vec<String> {
-    let mut dirs: Vec<String> = selection
-        .items
+fn prune_empty_dirs(account_root: &Path, entries: &[Entry]) -> Vec<String> {
+    let unique_dirs: BTreeSet<String> = entries
         .iter()
         .filter_map(|candidate| {
             Path::new(&candidate.rel)
@@ -680,14 +1191,17 @@ fn prune_empty_dirs(account_root: &Path, selection: &Selection) -> Vec<String> {
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
         })
         .collect();
+    let mut dirs: Vec<_> = unique_dirs.into_iter().collect();
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.split('/').count()));
-    dirs.dedup();
     let mut removed = Vec::new();
     for dir in dirs {
         if !in_cleanable_scope(&format!("{dir}/")) {
             continue;
         }
         let path = account_root.join(&dir);
+        if path.canonicalize().ok().as_deref() != Some(path.as_path()) {
+            continue;
+        }
         let empty = fs::read_dir(&path)
             .map(|mut entries| entries.next().is_none())
             .unwrap_or(false);
@@ -698,33 +1212,118 @@ fn prune_empty_dirs(account_root: &Path, selection: &Selection) -> Vec<String> {
     removed
 }
 
+#[derive(serde::Deserialize)]
+struct Identity {
+    dev: u64,
+    ino: u64,
+    mtime_ns: u128,
+    ctime_ns: i128,
+}
+
+#[derive(serde::Deserialize)]
 struct Entry {
+    #[serde(rename = "type")]
+    entry_type: String,
     id: usize,
     rel: String,
+    kind: String,
     size: u64,
+    mtime: i64,
+    nlink: u64,
+    identity: Option<Identity>,
+    replacement_rel: Option<String>,
+}
+
+impl Entry {
+    fn matches(&self, meta: &fs::Metadata, moved: bool) -> bool {
+        let rec = storage::record(self.rel.clone(), meta);
+        rec.size == self.size
+            && rec.mtime == self.mtime
+            && rec.nlink == self.nlink
+            && self.identity.as_ref().is_none_or(|identity| {
+                rec.dev == identity.dev
+                    && rec.ino == identity.ino
+                    && rec.mtime_ns == identity.mtime_ns
+                    // rename 会改变已移动 inode 的 ctime，也会影响同批次的其他硬链接。
+                    && (moved || self.nlink > 1 || rec.ctime_ns == identity.ctime_ns)
+            })
+    }
+}
+
+fn safe_component(part: &str) -> bool {
+    if part.is_empty() || part.contains(['\\', '\0']) || (cfg!(windows) && part.contains(':')) {
+        return false;
+    }
+    let mut components = Path::new(part).components();
+    matches!(components.next(), Some(Component::Normal(name)) if name == part)
+        && components.next().is_none()
+}
+
+fn safe_relative(rel: &str) -> bool {
+    rel.split('/').all(safe_component)
 }
 
 fn read_entries(batch_dir: &Path) -> Result<Vec<Entry>> {
-    let text = fs::read_to_string(batch_dir.join("manifest.jsonl"))?;
+    use std::io::{BufRead, BufReader};
+    let path = batch_dir.join("manifest.jsonl");
+    ensure!(batch_file(&path)?.is_some(), "隔离批次缺少清单");
+    let mut lines = BufReader::new(File::open(&path)?).lines();
+    let header: Value = serde_json::from_str(&lines.next().context("清单头为空")??)?;
+    let batch = read_batch_json(batch_dir)?;
+    ensure!(
+        header["type"] == "meta"
+            && matches!(header["v"].as_u64(), Some(1 | 2))
+            && header["batch"] == batch["batch"]
+            && header["wxid"] == batch["wxid"]
+            && header["root"] == batch["root"],
+        "清单头与批次信息不一致"
+    );
     let mut entries = Vec::new();
-    for line in text.lines() {
-        let value: Value = serde_json::from_str(line)?;
-        if value["type"] == "entry" {
-            entries.push(Entry {
-                id: value["id"].as_u64().unwrap_or_default() as usize,
-                rel: value["rel"]
-                    .as_str()
-                    .context("manifest 缺少 rel")?
-                    .to_string(),
-                size: value["size"].as_u64().unwrap_or_default(),
-            });
+    let mut seen = BTreeSet::new();
+    for line in lines {
+        let entry: Entry = serde_json::from_str(&line?)?;
+        ensure!(entry.entry_type == "entry", "清单含无效条目类型");
+        ensure!(
+            header["v"] != 2 || entry.identity.is_some(),
+            "清单缺少文件身份记录"
+        );
+        ensure!(
+            entry.id == entries.len() && seen.insert(entry.rel.clone()),
+            "清单条目重复或序号不连续"
+        );
+        ensure!(
+            safe_relative(&entry.rel)
+                && in_cleanable_scope(&entry.rel)
+                && storage::classify(&entry.rel).is_some_and(|class| {
+                    class.kind == entry.kind && storage::group_of(class.kind).is_some()
+                }),
+            "清单条目不在可清理范围内"
+        );
+        if let Some(replacement) = &entry.replacement_rel {
+            ensure!(
+                safe_relative(replacement)
+                    && thumbnail_replacement_paths(&entry.rel, &entry.kind)
+                        .iter()
+                        .any(|(path, _)| path == replacement),
+                "清单内的媒体替代路径无效"
+            );
         }
+        entries.push(entry);
     }
+    ensure!(
+        entries.iter().all(|entry| entry
+            .replacement_rel
+            .as_ref()
+            .is_none_or(|file| !seen.contains(file))),
+        "清单同时包含缩略图及其替代文件"
+    );
     Ok(entries)
 }
 
 fn read_batch_json(batch_dir: &Path) -> Result<Value> {
-    let bytes = fs::read(batch_dir.join("batch.json"))?;
+    let path = batch_dir.join("batch.json");
+    ensure!(batch_file(&path)?.is_some(), "隔离批次缺少元数据");
+    let bytes = fs::read(path)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -742,6 +1341,7 @@ pub fn restore(batch_dir: &Path, path_prefix: Option<&str>) -> Result<Value> {
         "批次记录的账号目录不存在：{}",
         root.display()
     );
+    let root = root.canonicalize()?;
     let entries = read_entries(batch_dir)?;
     let mut restored = 0u64;
     let mut restored_bytes = 0u64;
@@ -764,8 +1364,8 @@ pub fn restore(batch_dir: &Path, path_prefix: Option<&str>) -> Result<Value> {
         );
         let quarantine_file = batch_dir.join(&entry.rel);
         let origin = root.join(&entry.rel);
-        if quarantine_file.try_exists().unwrap_or(false) {
-            if origin.try_exists().unwrap_or(false) {
+        if batch_file(&quarantine_file)?.is_some() {
+            if fs::symlink_metadata(&origin).is_ok() {
                 conflicts.push(entry.rel.clone());
                 continue;
             }
@@ -783,7 +1383,7 @@ pub fn restore(batch_dir: &Path, path_prefix: Option<&str>) -> Result<Value> {
                 }
                 Err(error) => missing.push(format!("{}: {error}", entry.rel)),
             }
-        } else if origin.try_exists().unwrap_or(false) {
+        } else if batch_file(&origin)?.is_some() {
             noop += 1; // 崩溃于 rename 之前：文件从未离开原位。
         } else {
             missing.push(entry.rel.clone());
@@ -868,9 +1468,10 @@ fn prune_quarantine_tree(batch_dir: &Path) -> Result<()> {
 fn journal_digests(batch_dir: &Path) -> Result<BTreeMap<usize, String>> {
     let path = batch_dir.join("journal.jsonl");
     let mut digests = BTreeMap::new();
-    let Ok(text) = fs::read_to_string(&path) else {
+    if batch_file(&path)?.is_none() {
         return Ok(digests);
-    };
+    }
+    let text = fs::read_to_string(&path)?;
     for line in text.lines() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -890,7 +1491,7 @@ fn journal_digests(batch_dir: &Path) -> Result<BTreeMap<usize, String>> {
 /// 对账：每个 manifest 条目判定 位置/大小/校验和 状态。
 pub fn verify(batch_dir: &Path, full: bool) -> Result<Value> {
     let batch = read_batch_json(batch_dir)?;
-    let root = PathBuf::from(batch["root"].as_str().context("批次缺少 root")?.to_string());
+    let root = paths::resolve(Path::new(batch["root"].as_str().context("批次缺少 root")?))?;
     let entries = read_entries(batch_dir)?;
     let digests = full.then(|| journal_digests(batch_dir)).transpose()?;
     let mut at_quarantine = 0u64;
@@ -903,17 +1504,14 @@ pub fn verify(batch_dir: &Path, full: bool) -> Result<Value> {
     for entry in &entries {
         let q = batch_dir.join(&entry.rel);
         let o = root.join(&entry.rel);
-        let q_exists = q.try_exists().unwrap_or(false);
-        let o_exists = o.try_exists().unwrap_or(false);
-        if q_exists && o_exists {
+        let q_meta = batch_file(&q)?;
+        let o_exists = batch_file(&o)?.is_some();
+        if q_meta.is_some() && o_exists {
             duplicated.push(entry.rel.clone());
-        } else if q_exists {
+        } else if let Some(meta) = q_meta {
             at_quarantine += 1;
             bytes_in_quarantine += entry.size;
-            let actual = fs::symlink_metadata(win_long(&q))
-                .map(|meta| meta.len())
-                .unwrap_or(0);
-            if actual != entry.size {
+            if meta.len() != entry.size {
                 size_mismatch.push(entry.rel.clone());
             } else if full {
                 let recorded = digests.as_ref().and_then(|map| map.get(&entry.id).cloned());
@@ -959,26 +1557,58 @@ pub fn valid_batch_id(id: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// 验证批次路径是真实目录，并与目录中的批次、账号和隔离区记录一致。
+pub fn batch_path(quarantine: &Path, wxid: &str, id: &str) -> Result<PathBuf> {
+    ensure!(safe_component(wxid), "账号目录名无效");
+    ensure!(valid_batch_id(id), "批次 ID 无效：{id}");
+    let quarantine = quarantine.canonicalize()?;
+    let account = quarantine.join(wxid);
+    ensure!(
+        fs::symlink_metadata(&account).is_ok_and(|meta| meta.is_dir())
+            && account.canonicalize()? == account,
+        "隔离区账号目录无效"
+    );
+    let dir = account.join(id);
+    ensure!(
+        fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) && dir.canonicalize()? == dir,
+        "未找到有效批次 {id}"
+    );
+    let batch = read_batch_json(&dir)?;
+    let recorded = batch["quarantine"].as_str().context("批次缺少隔离区")?;
+    ensure!(
+        batch["batch"] == id
+            && batch["wxid"] == wxid
+            && paths::resolve(Path::new(recorded))? == quarantine,
+        "批次 {id} 与当前账号或隔离区不一致"
+    );
+    Ok(dir)
+}
+
 pub fn list(quarantine: &Path, wxid: &str) -> Result<Vec<BatchRow>> {
+    ensure!(safe_component(wxid), "账号目录名无效");
     let base = quarantine.join(wxid);
     let mut rows = Vec::new();
-    let Ok(entries) = fs::read_dir(&base) else {
-        return Ok(rows);
+    let entries = match fs::read_dir(&base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(rows),
+        Err(error) => return Err(error.into()),
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(bytes) = fs::read(path.join("batch.json")) else {
+    for entry in entries {
+        let entry = entry?;
+        let Some(id) = entry
+            .file_name()
+            .into_string()
+            .ok()
+            .filter(|id| valid_batch_id(id))
+        else {
             continue;
         };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        let Ok(path) = batch_path(quarantine, wxid, &id) else {
             continue;
         };
-        // id 由 wxkit 生成（十六进制-序号）；非法值直接忽略，防伪造 batch.json 穿越删除。
-        let Some(id) = value["batch"].as_str().filter(|id| valid_batch_id(id)) else {
-            continue;
-        };
+        let value = read_batch_json(&path)?;
         rows.push(BatchRow {
-            batch: id.to_string(),
+            batch: id,
             status: value["status"].as_str().unwrap_or_default().to_string(),
             created_at: value["created_at"].as_u64().unwrap_or_default(),
             planned: value["planned"].as_u64().unwrap_or_default(),
@@ -991,33 +1621,112 @@ pub fn list(quarantine: &Path, wxid: &str) -> Result<Vec<BatchRow>> {
     Ok(rows)
 }
 
-/// gc：仅删除过期批次的隔离区内容，绝不触碰原目录。
+/// 保留按日期筛选批次的原有回收入口。
 pub fn gc(quarantine: &Path, wxid: &str, older_than_days: u64, force: bool) -> Result<Value> {
-    let cutoff = crate::core::paths::now().saturating_sub(older_than_days.saturating_mul(86_400));
-    let rows = list(quarantine, wxid)?;
-    let mut candidates = Vec::new();
-    for row in &rows {
+    let cutoff = paths::now().saturating_sub(older_than_days.saturating_mul(86_400));
+    let ids: Vec<_> = list(quarantine, wxid)?
+        .into_iter()
+        .filter(|row| row.created_at <= cutoff)
+        .map(|row| row.batch)
+        .collect();
+    gc_selected(quarantine, wxid, &ids, force)
+}
+
+/// 回收精确指定的批次。所有 ID 必须先通过校验，再开始删除。
+pub fn gc_batches(quarantine: &Path, wxid: &str, ids: &[String], force: bool) -> Result<Value> {
+    ensure!(!ids.is_empty(), "请指定至少一个需要回收的批次");
+    gc_selected(quarantine, wxid, ids, force)
+}
+
+fn gc_selected(quarantine: &Path, wxid: &str, ids: &[String], force: bool) -> Result<Value> {
+    let mut selected = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut total_bytes = 0u64;
+    for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
+        let dir = batch_path(quarantine, wxid, id)?;
+        let batch = read_batch_json(&dir)?;
+        let status = batch["status"].as_str().context("批次缺少状态")?;
         ensure!(
-            row.status != "running",
-            "批次 {} 仍在执行中，先完成或回滚后再 gc",
-            row.batch
+            matches!(
+                status,
+                "done" | "restored" | "aborted" | "restore-partial" | "restore-empty"
+            ),
+            "批次 {id} 处于 {status} 状态，请先完成或恢复后再回收"
         );
-        if row.created_at <= cutoff {
-            candidates.push(row.batch.clone());
+        ensure!(
+            !dir.join("lost-found").try_exists()?,
+            "批次 {id} 含回滚冲突文件，请先处理 lost-found"
+        );
+        let mut files = 0u64;
+        let mut bytes = 0u64;
+        for entry in read_entries(&dir)? {
+            if let Some(meta) = batch_file(&dir.join(&entry.rel))? {
+                files += 1;
+                bytes = bytes.saturating_add(meta.len());
+            }
         }
+        total_bytes = total_bytes.saturating_add(bytes);
+        let payload = gc_payload(&dir)?;
+        selected.push((
+            id,
+            dir,
+            payload,
+            json!({
+                "batch": id, "status": status, "isolated_files": files, "isolated_bytes": bytes
+            }),
+        ));
     }
+    let candidates: Vec<_> = selected.iter().map(|(id, _, _, _)| id).collect();
+    let batches: Vec<_> = selected.iter().map(|(_, _, _, value)| value).collect();
+    let before = crate::platform::volume_available_bytes(quarantine).ok();
     if !force {
         return Ok(json!({
-            "candidates": candidates, "count": candidates.len(), "force_required": true,
+            "candidates": candidates, "count": candidates.len(), "batches": batches,
+            "isolated_bytes": total_bytes, "force_required": true,
+            "released_bytes": 0, "volume_available_before_bytes": before
         }));
     }
     let mut removed = Vec::new();
-    for id in &candidates {
-        let dir = quarantine.join(wxid).join(id);
-        fs::remove_dir_all(&dir).with_context(|| format!("删除批次失败 {id}"))?;
-        removed.push(id.clone());
+    let mut failed = Vec::new();
+    for (id, dir, payload, _) in &selected {
+        // 删除数据时保留清单。中途失败后仍可按同一个 ID 预览并继续回收。
+        let deletion = payload
+            .iter()
+            .try_for_each(|path| fs::remove_dir_all(win_long(path)));
+        match deletion.and_then(|()| fs::remove_dir_all(win_long(dir))) {
+            Ok(()) => removed.push(*id),
+            Err(error) => {
+                failed.push(json!({"batch": id, "error": error.to_string()}));
+                break;
+            }
+        }
     }
-    Ok(json!({"removed": removed, "count": removed.len()}))
+    let after = crate::platform::volume_available_bytes(quarantine).ok();
+    let released = before
+        .zip(after)
+        .map(|(before, after)| after.saturating_sub(before));
+    Ok(json!({
+        "removed": removed, "count": removed.len(), "failed": failed, "batches": batches,
+        "isolated_bytes": total_bytes, "released_bytes": released,
+        "volume_available_before_bytes": before, "volume_available_after_bytes": after,
+        "note": "释放量为卷可用空间的净增量，可能受其他进程和文件系统快照影响"
+    }))
+}
+
+fn gc_payload(batch_dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(batch_dir)? {
+        let entry = entry?;
+        match entry.file_name().to_str() {
+            Some("msg" | "cache" | "temp" | "business") if entry.file_type()?.is_dir() => {
+                dirs.push(entry.path());
+            }
+            Some("batch.json" | "manifest.jsonl" | "journal.jsonl" | "restore.jsonl")
+                if entry.file_type()?.is_file() => {}
+            _ => bail!("隔离批次含未知文件或目录：{}", entry.path().display()),
+        }
+    }
+    Ok(dirs)
 }
 
 fn sanitize(name: &str) -> String {

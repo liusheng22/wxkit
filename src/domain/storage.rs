@@ -1,10 +1,11 @@
 use super::{contact::ContactBook, Databases};
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
+    io::IsTerminal,
     path::Path,
 };
 
@@ -23,7 +24,7 @@ const EXPECTED_TOP: &[&str] = &[
     "migrate",
 ];
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Counts {
     pub files: u64,
     pub logical: u64,
@@ -51,6 +52,8 @@ pub struct Rec {
     pub rel: String,
     pub size: u64,
     pub mtime: i64,
+    pub mtime_ns: u128,
+    pub ctime_ns: i128,
     pub dev: u64,
     pub ino: u64,
     pub nlink: u64,
@@ -61,6 +64,7 @@ pub struct Walked {
     pub recs: Vec<Rec>,
     pub dirs: u64,
     pub symlinks: u64,
+    pub read_errors: u64,
     pub top_dirs: Vec<String>,
 }
 
@@ -69,19 +73,40 @@ pub fn walk(account_root: &Path) -> Result<Walked> {
     let mut recs = Vec::new();
     let mut dirs = 0u64;
     let mut symlinks = 0u64;
+    let mut read_errors = 0u64;
+    let mut entries_seen = 0u64;
+    let show_progress = std::io::stderr().is_terminal();
     let mut tops = Vec::new();
     let mut stack = vec![(account_root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
-            // 目录在扫描间隙消失：跳过，不影响整体统计口径。
-            Err(_) => continue,
+            Err(_) => {
+                read_errors += 1;
+                continue;
+            }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                read_errors += 1;
+                continue;
+            };
+            entries_seen += 1;
+            if show_progress && entries_seen.is_multiple_of(100_000) {
+                eprintln!(
+                    "微信存储扫描中：已检查 {entries_seen} 个条目（{dirs} 个目录、{} 个文件）",
+                    recs.len()
+                );
+            }
             let Ok(meta) = entry.metadata() else {
+                read_errors += 1;
                 continue;
             };
             let name = entry.file_name().into_string().unwrap_or_default();
+            if name.is_empty() {
+                read_errors += 1;
+                continue;
+            }
             let child_rel = if rel.is_empty() {
                 name.clone()
             } else {
@@ -100,24 +125,9 @@ pub fn walk(account_root: &Path) -> Result<Walked> {
                 stack.push((dir.join(&name), child_rel));
                 continue;
             }
-            let size = meta.len();
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let (dev, ino, nlink) = identity(&meta);
-            let class = classify(&child_rel);
-            recs.push(Rec {
-                rel: child_rel,
-                size,
-                mtime,
-                dev,
-                ino,
-                nlink,
-                class,
-            });
+            if ty.is_file() {
+                recs.push(record(child_rel, &meta));
+            }
         }
     }
     tops.sort();
@@ -125,37 +135,59 @@ pub fn walk(account_root: &Path) -> Result<Walked> {
         recs,
         dirs,
         symlinks,
+        read_errors,
         top_dirs: tops,
     })
 }
 
+pub fn record(rel: String, meta: &fs::Metadata) -> Rec {
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let (dev, ino, nlink, ctime_ns) = identity(meta);
+    let class = classify(&rel);
+    Rec {
+        rel,
+        size: meta.len(),
+        mtime: modified.as_secs() as i64,
+        mtime_ns: modified.as_nanos(),
+        ctime_ns,
+        dev,
+        ino,
+        nlink,
+        class,
+    }
+}
+
 #[cfg(unix)]
-fn identity(meta: &fs::Metadata) -> (u64, u64, u64) {
+fn identity(meta: &fs::Metadata) -> (u64, u64, u64, i128) {
     use std::os::unix::fs::MetadataExt;
-    (meta.dev(), meta.ino(), meta.nlink())
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    (meta.dev(), meta.ino(), meta.nlink(), ctime_ns)
 }
 
 #[cfg(windows)]
-fn identity(_meta: &fs::Metadata) -> (u64, u64, u64) {
+fn identity(_meta: &fs::Metadata) -> (u64, u64, u64, i128) {
     // std 的硬链接/卷序列号/文件索引 API 仍属未稳定特性（windows_by_handle），
     // 稳定后接入 GetFileInformationByHandle。当前在 Windows 上禁用去重统计：
     // (dev=0, ino=0, nlink=1) 使 dedupe 与 shared-hardlink 守卫保持惰性，
     // 归因与清理路径不受影响。
-    (0, 0, 1)
+    (0, 0, 1, 0)
 }
 
 fn date_ok(seg: &str) -> bool {
     let bytes = seg.as_bytes();
-    let month = bytes[5..]
-        .iter()
-        .filter(|b| b.is_ascii_digit())
-        .map(|b| b - b'0')
-        .fold(0u32, |acc, digit| acc * 10 + u32::from(digit));
-    bytes.len() == 7
-        && bytes[..4].iter().all(u8::is_ascii_digit)
-        && bytes[4] == b'-'
-        && bytes[5..].iter().all(u8::is_ascii_digit)
-        && (1..=12).contains(&month)
+    if bytes.len() != 7
+        || bytes[4] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let month = (bytes[5] - b'0') * 10 + (bytes[6] - b'0');
+    (1..=12).contains(&month)
 }
 
 fn img_kind(name: &str) -> Option<&'static str> {
@@ -284,7 +316,7 @@ pub fn classify(rel: &str) -> Option<Class> {
 }
 
 /// 清理选择的"组"。None 表示该 kind 不可清理（聊天文件/库文件/未知）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, clap::ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize, clap::ValueEnum)]
 pub enum Group {
     /// 三类缩略图（img_thumb + thumb_m + video_thumb），可再生。
     Thumb,
@@ -375,6 +407,7 @@ pub struct Scan {
     pub files: u64,
     pub dirs: u64,
     pub symlinks: u64,
+    pub read_errors: u64,
     pub logical: u64,
     pub allocated: u64,
     pub by_category: BTreeMap<&'static str, Counts>,
@@ -610,6 +643,7 @@ pub fn scan(
     }
     scan.dirs = walked.dirs;
     scan.symlinks = walked.symlinks;
+    scan.read_errors = walked.read_errors;
     Ok(scan)
 }
 
@@ -639,14 +673,17 @@ pub fn summary_value(scan: &Scan, generated_at: u64, book_loaded: bool) -> Value
         "wxid": scan.wxid,
         "generated_at": generated_at,
         "totals": {"files":scan.files, "dirs":scan.dirs, "symlinks":scan.symlinks,
-            "logical_bytes":scan.logical, "allocated_bytes":scan.allocated},
+            "logical_bytes":scan.logical, "allocated_bytes":scan.allocated,
+            "read_errors":scan.read_errors},
         "allocated_note": "allocated≈du 口径（文件按 4KiB 块向上取整；不含目录项开销）",
         "by_category": scan.by_category,
         "by_kind": scan.by_kind,
         "chat_media_bytes": {"attach":attach, "video":scan.unattributed_video.logical, "file":scan.unattributed_file.logical},
         "dedupe": {"groups":scan.shared.groups, "shared_files":scan.shared.files,
             "shared_logical_bytes":scan.shared.logical, "unique_bytes":scan.shared.unique,
-            "reclaimable_if_deduped":scan.shared.logical},
+            "already_shared_logical_bytes":scan.shared.logical,
+            "reclaimable_if_deduped":0,
+            "note":"硬链接已共享同一份物理数据；shared_logical_bytes 是逻辑计数，不是可回收空间。本统计不对独立文件做内容哈希"},
         "attribution": {
             "resource_db": scan.attributed_video.files > 0 || scan.attributed_file.files > 0,
             "video": {"attributed_bytes": scan.attributed_video.logical,
@@ -979,6 +1016,8 @@ mod tests {
         let c = class("msg/attach/abc123/2024-01/Img/noext");
         assert_eq!(c.kind, "attach_other");
         let c = class("msg/attach/abc123/2024-13/Img/x.dat");
+        assert_eq!(c.kind, "attach_other");
+        let c = class("msg/attach/abc123/tmp/Img/x.dat");
         assert_eq!(c.kind, "attach_other");
         let c = class("msg/attach/abc123/.DS_Store");
         assert_eq!(c.kind, "attach_other");

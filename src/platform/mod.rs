@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod volume;
+pub use volume::volume_available_bytes;
+
 pub struct CaptureOptions<'a> {
     pub wechat_bin: &'a Path,
     pub wxid: &'a str,

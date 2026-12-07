@@ -5,6 +5,8 @@ mod clean;
 pub mod fixture;
 #[path = "cli/phase2.rs"]
 mod phase2;
+#[path = "cli/plans.rs"]
+mod plans;
 #[path = "cli/storage.rs"]
 mod storage;
 use rusqlite::Connection;

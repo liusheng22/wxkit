@@ -50,10 +50,17 @@ fn plan_lists_suggested_and_respects_guards() -> Result<()> {
     let output = run_clean(&fx, &["clean", "plan"])?;
     let value = json(output);
     assert_eq!(value["mode"], "plan");
-    // 建议集：thumb(10+20) + img_hd(200) + cache(64) + temp(32) = 326；新缩略图被 24h 保护
-    assert_eq!(value["total_files"], 5);
-    assert_eq!(value["total_bytes"], 326);
-    assert_eq!(value["reclaimable_bytes"], 326);
+    // 保留缺少原件和最近修改的缩略图。
+    assert_eq!(value["total_files"], 4);
+    assert_eq!(value["total_bytes"], 306);
+    assert_eq!(value["reclaimable_bytes"], 306);
+    assert!(value.get("items").is_none());
+    assert!(value.get("skipped").is_none());
+    assert_eq!(
+        value["summary"]["skipped_by_reason"]["no-local-original"]["bytes"],
+        20
+    );
+    let value = json(run_clean(&fx, &["clean", "plan", "--details"])?);
     let skipped: Vec<&str> = value["skipped"]
         .as_array()
         .unwrap()
@@ -61,6 +68,7 @@ fn plan_lists_suggested_and_respects_guards() -> Result<()> {
         .map(|row| row["reason"].as_str().unwrap())
         .collect();
     assert!(skipped.contains(&"recent-24h"));
+    assert!(skipped.contains(&"no-local-original"));
     // 结构性内容永不在候选
     let rels: Vec<String> = value["items"]
         .as_array()
@@ -87,6 +95,27 @@ fn plan_lists_suggested_and_respects_guards() -> Result<()> {
     )?;
     let value = json(output);
     assert_eq!(value["total_files"], 1);
+    // 同一批也选中原件和高清副本时，不能用它们来放行缩略图。
+    let value = json(run_clean(
+        &fx,
+        &[
+            "clean",
+            "plan",
+            "--kind",
+            "thumb,img-orig,img-hd",
+            "--before",
+            "2099-01-01",
+        ],
+    )?);
+    assert_eq!(value["total_files"], 2);
+    assert_eq!(
+        value["summary"]["skipped_by_reason"]["replacement-also-selected"]["files"],
+        1
+    );
+    assert_eq!(
+        value["summary"]["chats"][0]["thumbnails_by_status"]["replacement-also-selected"]["bytes"],
+        10
+    );
     // 聊天文件永不可清
     let output = run_clean(&fx, &["clean", "plan", "--kind", "file"])?;
     assert!(!output.status.success());
@@ -111,7 +140,15 @@ fn run_moves_to_quarantine_and_restore_roundtrip() -> Result<()> {
     // 执行
     let output = run_clean(
         &fx,
-        &["clean", "run", "--kind", "thumb", "--execute", "--yes"],
+        &[
+            "clean",
+            "run",
+            "--kind",
+            "thumb",
+            "--allow-unverified-thumbs",
+            "--execute",
+            "--yes",
+        ],
     )?;
     let report = json(output);
     assert_eq!(report["status"], "done");
@@ -299,7 +336,7 @@ fn symlinks_never_enter_candidates() -> Result<()> {
     let link = fx.account().join("cache/escape");
     fs::create_dir_all(link.parent().unwrap())?;
     std::os::unix::fs::symlink(&target, &link)?;
-    let output = run_clean(&fx, &["clean", "plan", "--kind", "cache"])?;
+    let output = run_clean(&fx, &["clean", "plan", "--kind", "cache", "--details"])?;
     let value = json(output);
     let rels: Vec<String> = value["items"]
         .as_array()
@@ -316,7 +353,15 @@ fn verify_detects_missing_and_origin_states() -> Result<()> {
     let fx = setup()?;
     let output = run_clean(
         &fx,
-        &["clean", "run", "--kind", "thumb", "--execute", "--yes"],
+        &[
+            "clean",
+            "run",
+            "--kind",
+            "thumb",
+            "--allow-unverified-thumbs",
+            "--execute",
+            "--yes",
+        ],
     )?;
     let batch = batch_id(&json(output));
     let quarantine = quarantine_root(&fx);
@@ -355,6 +400,96 @@ fn quarantine_root(fx: &Fixture) -> std::path::PathBuf {
     #[cfg(windows)]
     let base = fx.user.join("local/wxkit/quarantine");
     base
+}
+
+#[test]
+fn exact_gc_previews_and_only_removes_the_requested_batch() -> Result<()> {
+    let fx = setup()?;
+    let create = |kind| run_clean(&fx, &["clean", "run", "--kind", kind, "--execute", "--yes"]);
+    let first = json(create("cache")?);
+    let second = json(create("temp")?);
+    assert_eq!(first["isolated_bytes"], 64);
+    assert_eq!(first["released_bytes"], 0);
+    let first = batch_id(&first);
+    let second = batch_id(&second);
+    let account_quarantine = quarantine_root(&fx).join(super::fixture::ACCOUNT);
+    let preview = json(run_clean(&fx, &["clean", "gc", "--batch", &first])?);
+    assert_eq!(preview["candidates"], serde_json::json!([first]));
+    assert_eq!(preview["batches"][0]["isolated_bytes"], 64);
+    assert!(account_quarantine.join(&first).is_dir());
+    let invalid = run_clean(
+        &fx,
+        &[
+            "clean", "gc", "--batch", &first, "--batch", "f0f0", "--force",
+        ],
+    )?;
+    assert!(!invalid.status.success());
+    assert!(account_quarantine.join(&first).is_dir());
+    let done = json(run_clean(
+        &fx,
+        &["clean", "gc", "--batch", &first, "--force"],
+    )?);
+    assert_eq!(done["removed"], serde_json::json!([first]));
+    assert_eq!(done["failed"], serde_json::json!([]));
+    assert!(done["volume_available_before_bytes"].is_number());
+    assert!(done["volume_available_after_bytes"].is_number());
+    assert!(done["released_bytes"].is_number());
+    assert!(!account_quarantine.join(&first).exists());
+    assert!(account_quarantine.join(&second).join("temp/t1").is_file());
+    Ok(())
+}
+
+#[test]
+fn resume_legacy_batch_only_moves_manifest_pending_files() -> Result<()> {
+    let fx = setup()?;
+    let output = run_clean(
+        &fx,
+        &["clean", "run", "--kind", "cache,temp", "--execute", "--yes"],
+    )?;
+    let id = batch_id(&json(output));
+    let dir = quarantine_root(&fx).join(super::fixture::ACCOUNT).join(&id);
+    // 模拟在第二次移动前中止，同时验证早期版本写入的清单仍可续跑。
+    let origin = fx.account().join("temp/t1");
+    fs::create_dir_all(origin.parent().unwrap())?;
+    fs::rename(dir.join("temp/t1"), &origin)?;
+    let manifest = dir.join("manifest.jsonl");
+    let mut legacy = Vec::new();
+    for line in fs::read_to_string(&manifest)?.lines() {
+        let mut line: Value = serde_json::from_str(line)?;
+        if line["type"] == "meta" {
+            line["v"] = 1.into();
+        } else {
+            line.as_object_mut().unwrap().remove("identity");
+            line.as_object_mut().unwrap().remove("replacement_rel");
+        }
+        serde_json::to_writer(&mut legacy, &line)?;
+        legacy.push(b'\n');
+    }
+    fs::write(manifest, legacy)?;
+    let metadata = dir.join("batch.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&metadata)?)?;
+    state["v"] = 1.into();
+    state["status"] = "running".into();
+    fs::write(metadata, serde_json::to_vec(&state)?)?;
+    let extra = fx.file("cache/not-in-manifest", 19)?;
+    fx.age(&extra, OLD_DAYS)?;
+    let report = json(run_clean(
+        &fx,
+        &["clean", "resume", "--batch", &id, "--yes"],
+    )?);
+    assert_eq!(report["resumed"], true);
+    assert_eq!(report["status"], "done");
+    assert_eq!(report["moved"], 2);
+    assert_eq!(report["isolated_bytes"], 96);
+    assert_eq!(report["released_bytes"], 0);
+    assert_eq!(report["skipped"], serde_json::json!([]));
+    assert!(extra.is_file());
+    assert!(!origin.exists());
+    assert!(dir.join("temp/t1").is_file());
+    let verify = json(run_clean(&fx, &["clean", "verify", "--batch", &id])?);
+    assert_eq!(verify["at_quarantine"], 2);
+    assert_eq!(verify["missing"], serde_json::json!([]));
+    Ok(())
 }
 
 #[test]
@@ -403,25 +538,14 @@ fn clean_uses_resource_attribution_and_blocks_shared() -> Result<()> {
         )?;
         fx.age(&path, 30)?;
     }
-    // 无 --chat：共享内容随时间窗批量清理，不受保护
+    // 即使按时间筛选，默认仍保留共享视频。
     let output = run_clean(
         &fx,
         &["clean", "plan", "--kind", "video", "--before", "2099-01-01"],
     )?;
     let value = json(output);
-    assert_eq!(value["total_files"], 2);
-    // --chat 张三：共享视频默认保护
-    let output = run_clean(&fx, &["clean", "plan", "--kind", "video", "--chat", "张三"])?;
-    let value = json(output);
     assert_eq!(value["total_files"], 1);
-    let reasons: Vec<&str> = value["skipped"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["reason"].as_str().unwrap())
-        .collect();
-    assert!(reasons.contains(&"shared-content"));
-    // --include-shared 解锁
+    // --chat 张三：共享视频默认保护
     let output = run_clean(
         &fx,
         &[
@@ -431,6 +555,30 @@ fn clean_uses_resource_attribution_and_blocks_shared() -> Result<()> {
             "video",
             "--chat",
             "张三",
+            "--details",
+        ],
+    )?;
+    let value = json(output);
+    assert_eq!(value["total_files"], 1);
+    let reasons: Vec<&str> = value["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["reason"].as_str().unwrap())
+        .collect();
+    assert!(reasons.contains(&"shared-content"));
+    // 主动包含共享文件时，也须覆盖全部归属会话。
+    let output = run_clean(
+        &fx,
+        &[
+            "clean",
+            "plan",
+            "--kind",
+            "video",
+            "--chat",
+            "张三",
+            "--chat",
+            super::fixture::GROUP,
             "--include-shared",
         ],
     )?;
