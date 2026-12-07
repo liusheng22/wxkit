@@ -289,25 +289,23 @@ fn quarantine_must_be_same_volume_and_outside_root() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn symlinks_never_enter_candidates() -> Result<()> {
     let fx = setup()?;
-    #[cfg(unix)]
-    {
-        let target = fx.file("outside-target", 8)?;
-        let link = fx.account().join("cache/escape");
-        fs::create_dir_all(link.parent().unwrap())?;
-        std::os::unix::fs::symlink(&target, &link)?;
-        let output = run_clean(&fx, &["clean", "plan", "--kind", "cache"])?;
-        let value = json(output);
-        let rels: Vec<String> = value["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["rel"].as_str().unwrap().to_string())
-            .collect();
-        assert!(!rels.iter().any(|rel| rel.contains("escape")));
-    }
+    let target = fx.file("outside-target", 8)?;
+    let link = fx.account().join("cache/escape");
+    fs::create_dir_all(link.parent().unwrap())?;
+    std::os::unix::fs::symlink(&target, &link)?;
+    let output = run_clean(&fx, &["clean", "plan", "--kind", "cache"])?;
+    let value = json(output);
+    let rels: Vec<String> = value["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["rel"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!rels.iter().any(|rel| rel.contains("escape")));
     Ok(())
 }
 
