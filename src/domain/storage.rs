@@ -136,13 +136,12 @@ fn identity(meta: &fs::Metadata) -> (u64, u64, u64) {
 }
 
 #[cfg(windows)]
-fn identity(meta: &fs::Metadata) -> (u64, u64, u64) {
-    use std::os::windows::fs::MetadataExt;
-    (
-        meta.volume_serial_number().unwrap_or(0) as u64,
-        meta.file_index().unwrap_or(0) as u64,
-        meta.number_of_links().unwrap_or(1) as u64,
-    )
+fn identity(_meta: &fs::Metadata) -> (u64, u64, u64) {
+    // std 的硬链接/卷序列号/文件索引 API 仍属未稳定特性（windows_by_handle），
+    // 稳定后接入 GetFileInformationByHandle。当前在 Windows 上禁用去重统计：
+    // (dev=0, ino=0, nlink=1) 使 dedupe 与 shared-hardlink 守卫保持惰性，
+    // 归因与清理路径不受影响。
+    (0, 0, 1)
 }
 
 fn date_ok(seg: &str) -> bool {
