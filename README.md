@@ -2,9 +2,10 @@
 
 # wxkit
 
-**微信 4.x 跨平台本地数据引擎 CLI（macOS / Windows / Linux）**
+**微信 4.x 本地数据引擎 CLI · 单文件 · macOS / Windows / Linux**
 
-单文件纯 Rust 二进制 · 零 Python / SQLCipher 外部依赖 · 严格只读 · 清理可回滚
+把电脑上的微信数据变成**可查询、可统计、可治理**：
+聊天记录、会话与未读、联系人、收藏、表情、磁盘占用——全部只读，全程本机，清理可回滚。
 
 [![CI](https://github.com/liusheng22/wxkit/actions/workflows/ci.yml/badge.svg)](https://github.com/liusheng22/wxkit/actions/workflows/ci.yml)
 [![Release](https://github.com/liusheng22/wxkit/actions/workflows/release.yml/badge.svg)](https://github.com/liusheng22/wxkit/releases)
@@ -14,70 +15,83 @@
 
 </div>
 
----
+## 你的问题，直接问
 
-微信把电脑占掉几十上百 GB，却没人说得清"空间到底花在哪、什么能删、删了会不会坏"。
-wxkit 用三条命令回答这件事：
+| 你想知道 | 一条命令 |
+| --- | --- |
+| 上周和谁聊了什么？能不能导出？ | `wxkit messages list --chat 某人 --since 2026-11-30`（可导出 md/JSON） |
+| 我有多少没读的消息？哪些被免打扰了？ | `wxkit unread --scope muted` |
+| 这几个 G 的磁盘被谁吃掉的？ | `wxkit storage chats` |
+| 这周微信又胖了多少？胖在哪？ | `wxkit storage snapshot` → `diff` |
+| 什么能清？清了会不会坏？ | `wxkit clean plan` → `apply`（先预览，可完整还原） |
+| 收藏的文件、表情包想批量拿出来？ | `wxkit favorites search` / `wxkit emoji export` |
+| 群里谁话最多？几点最活跃？ | `wxkit stats --chat 群名` |
 
-| 能力 | 命令 | 说明 |
+## 能力一览
+
+| 领域 | 能做什么 | 命令 |
 | --- | --- | --- |
-| **查** | `wxkit chats` / `messages` / `stats` … | 聊天记录、会话、统计、收藏、表情，全部本地只读 |
-| **盘点** | `wxkit storage summary` / `chats` / `files` | 每个 GB 在哪：按会话、按类型、按时间，含去重与归因率 |
-| **清** | `wxkit clean plan` → `apply` | 隔离式清理：先存清单，复核后移动到隔离区，随时完整还原 |
+| **聊天记录** | 查询、关键词搜索、按时间窗、导出 Markdown / JSONL | `messages` |
+| **会话与未读** | 会话列表、未读汇总（免打扰/聚合入口口径，详见 [unread-scopes](docs/unread-scopes.md)）、新消息增量 | `sessions` / `unread` / `new-messages` |
+| **联系人与群** | 联系人检索、标签、群成员、群公告 | `contacts` |
+| **统计** | 发送者排行、时段分布、消息类型 | `stats` |
+| **收藏与表情** | 收藏搜索与导出、表情地址提取与批量下载 | `favorites` / `emoji` |
+| **磁盘盘点** | 总量、会话排行、文件明细、快照差分（看增量） | `storage` |
+| **隔离清理** | 计划 → 复核 → 执行 → 还原，物理删除前全部可逆 | `clean` |
+
+所有命令支持 `--json`，参数与 JSON 契约见
+[skill 仓库的命令参考](https://github.com/liusheng22/skills/tree/main/skills/wxkit)。
 
 ## 快速开始
 
 ```bash
-# 安装（macOS / Linux / Windows，见下方全部方式）
+# 安装（macOS / Linux）
 curl -fsSL https://raw.githubusercontent.com/liusheng22/wxkit/main/scripts/install-wxkit.sh | bash
+# Windows（cmd）：scripts/install-wxkit.cmd
+# Homebrew：brew tap liusheng22/wxkit && brew install wxkit
+# 源码构建：cargo build --release（Rust 1.89+）
 
-# 列出账号与库状态
+# 看看有哪些账号
 wxkit accounts --json
 
-# 盘点：谁最占空间（含视频/文件的会话归因）
+# 磁盘占用排行（谁最占空间）
 wxkit storage chats --top 20 --json
 
-# 清理：预览建议集（缩略图/缓存等可再生内容），满意后存清单并执行
+# 清理预览（建议集：缩略图/缓存等可再生内容）
 wxkit clean plan --json
-wxkit clean plan --save first --json
-wxkit clean apply --plan first --execute --yes
 ```
 
-其他安装方式：
+## 三条承诺
+
+1. **只读查询**：查和盘点绝不写微信数据目录，聊天记录一个字不会变。
+2. **本机运行**：不联网、不上传任何数据；数据库密钥只存在你自己电脑上（权限 0600）。
+3. **清理可撤销**：清理先把文件移入隔离区并记录清单，`restore` 一键放回；
+   `gc --force` 是唯一的物理删除入口，且永不触碰聊天数据库与备份。
+
+完整威胁模型见 [SECURITY.md](SECURITY.md)。
+
+## 交给 Agent
+
+配套 Agent Skill 覆盖查询、盘点与清理的标准工作流（含确认与回滚协议）：
 
 ```bash
-brew tap liusheng22/wxkit && brew install wxkit   # macOS（Homebrew）
-# Windows cmd：见 README.en.md 或 scripts/install-wxkit.cmd
-# 源码构建：cargo build --release（需要 Rust 1.89+）
+npx skills add liusheng22/skills --skill wxkit
 ```
 
-## 安全承诺
-
-1. **严格只读**：查询与盘点绝不写微信数据目录；导出路径必须位于微信目录之外。
-2. **密钥不出本机**：数据库密钥保存在本机 wxkit 数据目录（权限 0600），任何输出不打印明文密钥。
-3. **清理可回滚**：`clean` 只把文件移动到隔离区并记录清单；`restore` 一键放回，`gc --force` 是唯一的物理删除入口。
-4. **禁区永不触碰**：`db_storage/**`（聊天记录数据库）、`Backup/**`、配置与密钥永不在清理候选集；执行前强制校验微信已退出。
-
-完整威胁模型与报告渠道见 [SECURITY.md](SECURITY.md)。
+装好后对 Agent 说人话即可：“帮我看看微信占了多少空间，能不能清一点”。
 
 ## 文档
 
 | 内容 | 位置 |
 | --- | --- |
-| 命令完整参考（面向用户与 Agent，含 JSON 契约） | [liusheng22/skills · wxkit](https://github.com/liusheng22/skills/tree/main/skills/wxkit) |
+| 命令完整参考（含 JSON 契约） | [liusheng22/skills · wxkit](https://github.com/liusheng22/skills/tree/main/skills/wxkit) |
 | 版本历史 | [CHANGELOG.md](CHANGELOG.md) |
 | 架构与数据格式、术语表 | [docs/architecture.md](docs/architecture.md) |
-| 媒体资源映射（视频/文件如何归因到会话） | [docs/media-mapping.md](docs/media-mapping.md) |
-| 存储清理设计（内部设计记录） | [docs/plan-storage-cleanup.md](docs/plan-storage-cleanup.md) |
+| 媒体资源映射 | [docs/media-mapping.md](docs/media-mapping.md) |
+| 存储清理设计（内部记录） | [docs/plan-storage-cleanup.md](docs/plan-storage-cleanup.md) |
 | 发布流程 | [docs/release.md](docs/release.md) |
 | 参与贡献 | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | 安全与隐私 | [SECURITY.md](SECURITY.md) |
-
-Agent 用户可一键安装配套 skill（含聊天查询、盘点与清理的标准工作流）：
-
-```bash
-npx skills add liusheng22/skills --skill wxkit
-```
 
 ## License
 
