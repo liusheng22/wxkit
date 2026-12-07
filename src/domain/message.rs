@@ -1,7 +1,7 @@
 use super::{contact::ContactBook, decode_wcdb_text, write_export, Databases};
 use crate::core::accounts::Scope;
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params_from_iter, Connection, Row};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -38,6 +38,8 @@ fn timestamp(s: &str, until: bool) -> Result<i64> {
 
 pub struct Query<'a> {
     pub chat: Option<&'a str>,
+    /// 由会话库标记为未读的服务器消息 ID。空切片不匹配任何消息。
+    pub server_ids: Option<&'a [i64]>,
     pub keyword: Option<String>,
     pub since: Option<i64>,
     pub until: Option<i64>,
@@ -45,6 +47,15 @@ pub struct Query<'a> {
     pub limit: usize,
     pub offset: usize,
     pub desc: bool,
+}
+
+impl Query<'_> {
+    fn has_matches(&self) -> bool {
+        self.limit != 0
+            && self
+                .server_ids
+                .is_none_or(|ids| ids.iter().any(|&id| id > 0))
+    }
 }
 
 pub fn time_range(since: Option<&str>, until: Option<&str>) -> Result<(Option<i64>, Option<i64>)> {
@@ -357,6 +368,7 @@ impl Shard<'_> {
         chat: Option<&str>,
         since: Option<i64>,
         until: Option<i64>,
+        server_ids: Option<&[i64]>,
         ordered: bool,
         mut visit: impl FnMut(&Conversation<'_>, &Row<'_>) -> Result<bool>,
     ) -> Result<()> {
@@ -364,6 +376,14 @@ impl Shard<'_> {
             "ORDER BY create_time DESC, 3 DESC, local_id DESC, 2 DESC"
         } else {
             ""
+        };
+        let mut bindings = vec![since.unwrap_or(i64::MIN), until.unwrap_or(i64::MAX)];
+        let id_filter = if let Some(ids) = server_ids {
+            bindings.extend(ids.iter().copied().filter(|&id| id > 0));
+            let placeholders = vec!["?"; bindings.len() - 2].join(",");
+            format!("AND server_id IN ({placeholders})")
+        } else {
+            String::new()
         };
         let mut read = |table: &str, username: &str| -> Result<()> {
             let chat = Conversation {
@@ -376,11 +396,8 @@ impl Shard<'_> {
             let table = table.replace('"', "\"\"");
             let mut stmt = self.db.prepare(&format!("SELECT local_id, coalesce(server_id,0), coalesce(sort_seq,0), create_time, local_type,
                 real_sender_id, message_content, compress_content, WCDB_CT_message_content FROM \"{table}\"
-                WHERE create_time BETWEEN ?1 AND ?2 {order}"))?;
-            let mut rows = stmt.query(params![
-                since.unwrap_or(i64::MIN),
-                until.unwrap_or(i64::MAX)
-            ])?;
+                WHERE create_time BETWEEN ?1 AND ?2 {id_filter} {order}"))?;
+            let mut rows = stmt.query(params_from_iter(&bindings))?;
             while let Some(row) = rows.next()? {
                 if !visit(&chat, row)? {
                     break;
@@ -416,7 +433,7 @@ impl Shard<'_> {
         until: Option<i64>,
         mut count: impl FnMut(Sample<'_>),
     ) -> Result<()> {
-        self.scan_rows(chat, since, until, false, |chat, row| {
+        self.scan_rows(chat, since, until, None, false, |chat, row| {
             let (base, sub) = packed_type(row)?;
             let sender = chat.sender(row)?;
             let group = chat.username.ends_with("@chatroom");
@@ -442,8 +459,8 @@ impl Shard<'_> {
     fn window(&self, q: &Query<'_>) -> Result<Window> {
         let capacity = q.offset.saturating_add(q.limit);
         let mut window = Window::default();
-        if capacity != 0 {
-            self.scan_rows(q.chat, q.since, q.until, true, |chat, row| {
+        if q.has_matches() {
+            self.scan_rows(q.chat, q.since, q.until, q.server_ids, true, |chat, row| {
                 if window.rows.len() == capacity {
                     let min = window.rows.first_key_value().unwrap().0;
                     if (row.get(3)?, row.get(2)?, row.get(0)?) < (min.0, min.1, min.2) {
@@ -542,7 +559,7 @@ pub(super) fn query_many(
     queries: &[Query<'_>],
 ) -> Result<(Vec<Vec<Message>>, Vec<String>)> {
     let mut windows: Vec<_> = queries.iter().map(|_| Window::default()).collect();
-    let skipped = if queries.is_empty() {
+    let skipped = if !queries.iter().any(Query::has_matches) {
         Vec::new()
     } else {
         visit_shards(dbs, book, |shard| {
@@ -635,6 +652,54 @@ mod tests {
         assert_eq!(timestamp("1970-01-01T08:01:01+08:00", false)?, 61);
         assert!(time_range(Some("2"), Some("1")).is_err());
         assert!(timestamp("2023-02-29", false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unread_ids_select_only_matching_messages_within_time_bounds() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let table = table_name("friend");
+        db.execute_batch(&format!(
+            "CREATE TABLE {table} (local_id, server_id, sort_seq, create_time, local_type,
+                 real_sender_id, message_content, compress_content, WCDB_CT_message_content);
+             INSERT INTO {table} VALUES
+                 (1, 100, 1, 11, 1, NULL, 'matched', NULL, NULL),
+                 (2, 200, 2, 12, 1, NULL, 'unmatched', NULL, NULL),
+                 (3, 300, 3, 15, 1, NULL, 'outside time range', NULL, NULL),
+                 (4,   0, 4, 13, 1, NULL, 'unknown server ID', NULL, NULL);"
+        ))?;
+        let book = ContactBook::default();
+        let shard = Shard {
+            db: &db,
+            book: &book,
+            wxid: "me",
+            senders: HashMap::new(),
+            tables: BTreeMap::from([(table, "friend".into())]),
+        };
+        let mut query = Query {
+            chat: Some("friend"),
+            server_ids: Some(&[0, 100, 100, 300]),
+            keyword: None,
+            since: Some(11),
+            until: Some(13),
+            raw: false,
+            limit: 20,
+            offset: 0,
+            desc: false,
+        };
+        let rows = shard.window(&query)?.rows;
+        assert_eq!(
+            rows.values().map(|msg| msg.server_id).collect::<Vec<_>>(),
+            vec![100]
+        );
+        query.server_ids = Some(&[]);
+        assert!(!query.has_matches());
+        assert!(shard.window(&query)?.rows.is_empty());
+        query.server_ids = None;
+        assert_eq!(shard.window(&query)?.rows.len(), 3);
+        query.limit = 0;
+        query.offset = 1;
+        assert!(shard.window(&query)?.rows.is_empty());
         Ok(())
     }
 

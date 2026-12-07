@@ -76,6 +76,57 @@ fn chat_fixture() -> Result<Fixture> {
 }
 
 #[test]
+fn unread_separates_notification_states_before_limit() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.db("contact/contact.db", true, |db| {
+        contacts(db)?;
+        db.execute_batch(
+            "UPDATE contact SET chat_room_notify=0 WHERE username='demo@chatroom';
+             UPDATE contact SET flag=3 WHERE username='wxid_friend';",
+        )?;
+        Ok(())
+    })?;
+    f.db("session/session.db", true, |db| {
+        db.execute_batch(
+            "CREATE TABLE SessionTable(username,unread_count,is_hidden,summary,last_timestamp,sort_timestamp);
+             INSERT INTO SessionTable VALUES
+                 ('demo@chatroom',100,0,'',104,104),
+                 ('wxid_friend',2,0,'',102,102),
+                 ('missing@chatroom',3,0,'',101,101),
+                 ('@placeholder_foldgroup',90,0,'',100,100),
+                 ('brandsessionholder',4,0,'',99,99);",
+        )?;
+        Ok(())
+    })?;
+    f.import()?;
+    let base = ["unread", "--messages-per-chat", "0", "--limit", "1"];
+    let query = |layout, scope| -> Result<Value> {
+        let mut args = base.to_vec();
+        args.extend(["--notification-layout", layout, "--scope", scope]);
+        f.json(&args)
+    };
+    let mac = query("macos", "unmuted")?;
+    assert_eq!(mac["total_unread_messages"], 2);
+    assert_eq!(mac["chats"][0]["username"], "wxid_friend");
+    assert_eq!(mac["unread_by_notification"]["muted"]["messages"], 100);
+    assert_eq!(mac["unread_by_notification"]["aggregate"]["messages"], 94);
+    assert_eq!(mac["unread_by_notification"]["unknown"]["messages"], 3);
+    assert_eq!(mac["skipped_shards"], json!([]));
+    assert_eq!(mac["chats"][0]["messages_basis"], "not_requested");
+    assert_eq!(query("windows", "unknown")?["total_unread_messages"], 103);
+    assert_eq!(
+        query("windows-one-muted", "unmuted")?["total_unread_messages"],
+        102
+    );
+    assert_eq!(
+        query("windows-zero-muted", "muted")?["total_unread_messages"],
+        100
+    );
+    assert_eq!(query("unknown", "unknown")?["total_unread_messages"], 105);
+    f.assert_readonly()
+}
+
+#[test]
 fn unread_and_incremental_messages() -> Result<()> {
     let f = chat_fixture()?;
     let unread = f.json(&["unread", "--limit", "1"])?;

@@ -21,6 +21,10 @@ pub struct Contact {
     label_ids: Vec<i64>,
     #[serde(skip)]
     pinyin: String,
+    #[serde(skip)]
+    pub(super) chat_room_notify: Option<i64>,
+    #[serde(skip)]
+    pub(super) flag: Option<i64>,
 }
 
 pub fn kind(username: &str, local_type: i64) -> &'static str {
@@ -112,6 +116,8 @@ impl Contact {
             labels: Vec::new(),
             label_ids: Vec::new(),
             pinyin: String::new(),
+            chat_room_notify: None,
+            flag: None,
         }
     }
 
@@ -201,6 +207,15 @@ fn label_ids(mut input: &[u8]) -> Option<Vec<i64>> {
 impl ContactBook {
     pub fn load(db: &Connection) -> Result<Self> {
         let mut book = Self::default();
+        let column = |name: &str| -> Result<bool> {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('contact') WHERE name=?1 COLLATE NOCASE)",
+                [name],
+                |row| row.get(0),
+            )?)
+        };
+        let has_room_notify = column("chat_room_notify")?;
+        let has_flag = column("flag")?;
         if has_table(db, "contact_label")? {
             let mut labels = db.prepare("SELECT label_id_, coalesce(label_name_,''), coalesce(sort_order_,0) FROM contact_label")?;
             for label in labels.query_map([], |r| {
@@ -219,18 +234,38 @@ impl ContactBook {
             if table == "stranger" && !has_table(db, table)? {
                 continue;
             }
-            let extra = if table == "contact" && !book.labels.is_empty() && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('contact') WHERE name='extra_buffer' COLLATE NOCASE)", [], |r| r.get::<_,bool>(0)
-            )? { "extra_buffer" } else { "NULL" };
+            let is_contact = table == "contact";
+            let extra = if is_contact && !book.labels.is_empty() && column("extra_buffer")? {
+                "extra_buffer"
+            } else {
+                "NULL"
+            };
+            let room_notify = if is_contact && has_room_notify {
+                "chat_room_notify"
+            } else {
+                "NULL"
+            };
+            let flag = if is_contact && has_flag {
+                "flag"
+            } else {
+                "NULL"
+            };
             let mut stmt = db.prepare(&format!(
                 "SELECT username, local_type, remark, nick_name, alias,
-                remark_quan_pin, remark_pin_yin_initial, pin_yin_initial, quan_pin, {extra} FROM {table}
+                remark_quan_pin, remark_pin_yin_initial, pin_yin_initial, quan_pin,
+                {extra}, {room_notify}, {flag} FROM {table}
                 WHERE username IS NOT NULL AND username != '' ORDER BY rowid"
             ))?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let field = |i| -> rusqlite::Result<String> {
                     Ok(row.get::<_, Option<String>>(i)?.unwrap_or_default())
+                };
+                let integer = |i| -> rusqlite::Result<Option<i64>> {
+                    Ok(match row.get_ref(i)? {
+                        ValueRef::Integer(n) => Some(n),
+                        _ => None,
+                    })
                 };
                 let username = field(0)?;
                 if book.contacts.contains_key(&username) {
@@ -266,6 +301,8 @@ impl ContactBook {
                     labels,
                     label_ids,
                     pinyin: [field(5)?, field(6)?, field(7)?, field(8)?].join("\n"),
+                    chat_room_notify: integer(10)?,
+                    flag: integer(11)?,
                 });
             }
         }

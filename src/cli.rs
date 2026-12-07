@@ -74,6 +74,12 @@ enum Command {
         messages_per_chat: usize,
         #[arg(long)]
         include_hidden: bool,
+        /// 选择会话的提醒状态
+        #[arg(long, value_enum, default_value = "all")]
+        scope: session::UnreadScope,
+        /// 指定导入数据的通知字段口径，默认按本机数据来源判断
+        #[arg(long, value_enum)]
+        notification_layout: Option<session::NotificationLayout>,
         #[arg(long)]
         raw: bool,
     },
@@ -519,6 +525,24 @@ enum Database {
 }
 
 impl Cli {
+    fn notification_layout(
+        &self,
+        explicit: Option<session::NotificationLayout>,
+    ) -> session::NotificationLayout {
+        use session::NotificationLayout;
+        explicit.unwrap_or_else(|| {
+            if self.wechat_data_dir.is_some() {
+                NotificationLayout::Unknown
+            } else if cfg!(target_os = "macos") {
+                NotificationLayout::Macos
+            } else if cfg!(windows) {
+                NotificationLayout::Windows
+            } else {
+                NotificationLayout::Unknown
+            }
+        })
+    }
+
     pub fn run(&self) -> Result<()> {
         if let Command::Emoji(Emoji::Export(options)) = &self.command {
             if let Some(path) = &options.urls_file {
@@ -646,7 +670,14 @@ impl Cli {
             }) => {
                 let book = contact_book_or_empty(&sources);
                 let rows = sources.read("session/session.db", |db| {
-                    session::list(db, &book, *include_hidden, *limit, *offset)
+                    session::list(
+                        db,
+                        &book,
+                        *include_hidden,
+                        *limit,
+                        *offset,
+                        self.notification_layout(None),
+                    )
                 })?;
                 self.print_rows(
                     &rows,
@@ -655,6 +686,7 @@ impl Cli {
                         "display_name",
                         "kind",
                         "unread_count",
+                        "notification",
                         "is_hidden",
                         "summary",
                         "last_timestamp",
@@ -667,15 +699,18 @@ impl Cli {
                 limit,
                 messages_per_chat,
                 include_hidden,
+                scope,
+                notification_layout,
                 raw,
             } => self.print_object(&session::feed(
                 &sources,
                 &contact_book_or_empty(&sources),
-                session::Feed::Unread,
+                session::Feed::Unread(*scope),
                 *include_hidden,
                 *limit,
                 *messages_per_chat,
                 *raw,
+                self.notification_layout(*notification_layout),
             )?),
             Command::NewMessages {
                 since,
@@ -698,6 +733,7 @@ impl Cli {
                     *limit_chats,
                     *messages_per_chat,
                     *raw,
+                    self.notification_layout(None),
                 )?)
             }
             Command::Stats {
@@ -941,6 +977,7 @@ impl Cli {
             dbs,
             &book,
             &message::Query {
+                server_ids: None,
                 chat: username,
                 since,
                 until,
