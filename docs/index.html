@@ -1,8 +1,17 @@
-<!doctype html><meta charset="utf-8"><title>wxkit docs</title>
-<body style="font:16px/1.6 -apple-system,sans-serif;max-width:680px;margin:40px auto;padding:0 24px">
-<h1>wxkit — docs</h1>
-<p><a href="blog/reverse-engineering-wechat-local-db.html">84GB of WeChat, and the database I had to implement from scratch</a> — the long-form write-up.</p>
+<!doctype html><meta charset="utf-8"><title>wxkit docs & blog</title>
+<body style="font:16px/1.6 Georgia,serif;max-width:680px;margin:40px auto;padding:0 24px">
+<h1>wxkit — docs & blog</h1>
+<h2>Blog series: WeChat's local data, read without WeChat</h2>
+<ol>
+<li><a href="blog/reverse-engineering-wechat-local-db.html">Building the tool</a> — goal, constraints, five decisions with costs.</li>
+<li><a href="blog/wechat-4x-local-database-format.html">The format, explained</a> — page layout, WAL, sharding, zstd, FTS.</li>
+<li><a href="blog/mapping-media-files-to-chats.html">Mapping media files to chats</a> — the protobuf index, with hit rates.</li>
+<li><a href="blog/capturing-sqlcipher-keys.html">Capturing the keys</a> — three platform paths, failure modes, validation.</li>
+</ol>
+<h2>Reference</h2>
 <p><a href="https://github.com/liusheng22/wxkit">Repository</a> ·
 <a href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">Media resource mapping</a> ·
 <a href="https://github.com/liusheng22/wxkit/blob/main/docs/architecture.md">Architecture</a> ·
+<a href="https://github.com/liusheng22/wxkit/blob/main/docs/unread-scopes.md">Unread & mute scopes</a> ·
 <a href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">Threat model</a></p>
+</body>

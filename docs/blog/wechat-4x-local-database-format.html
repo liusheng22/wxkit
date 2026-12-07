@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WeChat 4.x on desktop: the local database format, explained</title>
+<style>
+  :root{
+    --ink:#1a1d21; --paper:#fcfcf9; --muted:#6b7280; --rule:#d8d5cc; --accent:#0f62fe;
+    --code-bg:#f4f3ee; --hero:#e9e7df;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);
+    font:17px/1.72 Georgia,"Times New Roman",serif;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:680px;margin:0 auto;padding:0 24px}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .masthead{border-bottom:1px solid var(--rule);padding:18px 0;display:flex;
+    justify-content:space-between;align-items:baseline;
+    font:600 13px/1 -apple-system,"Segoe UI",sans-serif}
+  .masthead nav a{color:var(--muted);margin-left:18px}
+  header.article{padding:56px 0 8px}
+  .eyebrow{font:600 12px/1 -apple-system,"Segoe UI",sans-serif;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--muted)}
+  h1{font-size:42px;line-height:1.15;margin:14px 0 12px;font-weight:700;
+    letter-spacing:-.01em}
+  .deck{font-size:20px;line-height:1.5;color:#3f444a;margin:0 0 18px}
+  .byline{font:400 13px/1.6 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    border-top:1px solid var(--rule);padding-top:12px}
+  .hero{margin:28px 0 6px;background:var(--hero);aspect-ratio:16/9;
+    display:flex;align-items:flex-end;color:#3a3f45}
+  .hero pre{margin:0;padding:20px 22px;font:13px/1.5 "SF Mono",Menlo,monospace;
+    white-space:pre-wrap;overflow:hidden;width:100%}
+  .figcap{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  main p{margin:22px 0}
+  h2{font:700 26px/1.25 -apple-system,"Segoe UI",sans-serif;letter-spacing:-.01em;
+    margin:44px 0 10px}
+  h3{font:700 19px/1.3 -apple-system,"Segoe UI",sans-serif;margin:30px 0 8px}
+  .pull{border-left:3px solid var(--accent);padding:6px 0 6px 22px;margin:34px 0}
+  .pull p{font-size:24px;line-height:1.4;margin:0;font-weight:700;color:var(--ink)}
+  figure{margin:30px 0}
+  figure pre{margin:0;background:var(--code-bg);border:1px solid var(--rule);
+    padding:16px 18px;font:13px/1.55 "SF Mono",Menlo,monospace;overflow-x:auto}
+  figcaption{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  blockquote{margin:26px 0;padding:2px 22px;border-left:3px solid var(--rule);
+    color:#3f444a;font-style:italic}
+  ul,ol{padding-left:24px}li{margin:8px 0}
+  code{font:14px "SF Mono",Menlo,monospace;background:var(--code-bg);
+    padding:1px 5px;border-radius:3px}
+  pre code{background:none;padding:0}
+  table{border-collapse:collapse;width:100%;margin:24px 0;
+    font:14px/1.5 -apple-system,"Segoe UI",sans-serif}
+  th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;
+    vertical-align:top}
+  th{background:var(--code-bg);font-weight:600}
+  footer.author{margin-top:52px;border-top:1px solid var(--rule);padding-top:22px;
+    display:flex;gap:16px;align-items:flex-start}
+  .avatar{width:44px;height:44px;border-radius:50%;background:var(--ink);color:#fff;
+    display:flex;align-items:center;justify-content:center;
+    font:600 16px -apple-system,sans-serif;flex:none}
+  .related{margin-top:44px;border-top:1px solid var(--rule);padding-top:24px}
+  .related h3{font:600 13px/1 -apple-system,sans-serif;letter-spacing:.12em;
+    text-transform:uppercase;color:var(--muted)}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .card{border:1px solid var(--rule);padding:12px;font:14px/1.5 -apple-system,sans-serif}
+  .card .thumb{height:64px;background:var(--hero);margin-bottom:10px}
+  .card b{display:block;margin-bottom:4px}
+  .card span{color:var(--muted);font-size:13px}
+  @media(max-width:640px){h1{font-size:32px}.cards{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="masthead" data-od-id="masthead">
+  <div>LIU SHENG</div>
+  <nav><a href="https://github.com/liusheng22/wxkit">wxkit</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/CHANGELOG.md">changelog</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">security</a></nav>
+</div>
+
+<header class="article" data-od-id="headline">
+  <div class="eyebrow">Explainer</div>
+  <h1>WeChat 4.x on desktop: the local database format, explained</h1>
+  <p class="deck">Nine encrypted SQLite files, one table per conversation,
+  message bodies compressed with zstd, and a full-text index you can rebuild.
+  A field guide to what is actually on your disk, written for engineers who
+  would rather understand the format than trust a tool that claims to handle
+  it.</p>
+  <div class="byline">Liu Sheng · writes CLI tools in Rust · December 2026</div>
+</header>
+
+<div class="hero" data-od-id="hero">
+<pre>$ ls db_storage/message/
+message_0.db      message_3.db      message_6.db
+message_0.db-wal  message_3.db-wal  message_6.db-wal
+message_1.db      message_4.db      message_7.db
+message_2.db      message_5.db      message_fts.db
+media_0.db        media_1.db        message_resource.db</pre>
+</div>
+<p class="figcap">One account's message storage. Each file is a separate
+SQLCipher database with its own key.</p>
+
+<main data-od-id="body">
+
+<p>This is a reference walkthrough of the format WeChat 4.x for desktop uses
+to store chat data, based on reading it byte by byte and building a tool
+around it. It covers where the data lives, how the encryption envelope works,
+how messages are sharded, and where the commonly repeated explanations are
+wrong. Companion tool: <a
+href="https://github.com/liusheng22/wxkit">wxkit</a> (MIT). Everything here
+concerns your own data on your own machine.</p>
+
+<h2>The misconception to clear first</h2>
+
+<p>The popular explanation is "WeChat stores everything in one encrypted
+database". That is wrong in three directions. There is no single database:
+each account directory holds at least a dozen separate SQLCipher files, each
+with its own key. The chat history is not even in one of them: it is sharded
+across numbered files, and inside each file every conversation owns its own
+table. And the encryption does not wrap a normal SQLite file: the format is
+SQLCipher 4's, which changes the page layout, not just the bytes.</p>
+
+<p>A second misconception follows from the first. Because each file has its
+own key, you cannot capture one key and read everything. The key capture has
+to be per file, which is why tools that work on one machine fail on another.</p>
+
+<h2>The directory</h2>
+
+<p>The data root is <code>xwechat_files</code>. On macOS:
+<code>~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files</code>.
+On Windows it is <code>xwechat_files</code> under the user profile or
+Documents; the app also allows moving it to another drive entirely. Inside,
+one directory per account, named after the account id with a device
+suffix.</p>
+
+<table>
+<tr><th>Path</th><th>Content</th><th>Notes</th></tr>
+<tr><td><code>db_storage/message/message_N.db</code></td>
+<td>Sharded chat messages, SQLCipher</td>
+<td>N = 0..7, each file has its own key</td></tr>
+<tr><td><code>db_storage/message/message_fts.db</code></td>
+<td>Full-text index</td>
+<td>1.2GB on my machine; rebuildable</td></tr>
+<tr><td><code>db_storage/message/message_resource.db</code></td>
+<td>Resource index</td>
+<td>Maps media files to messages, protobuf blobs</td></tr>
+<tr><td><code>db_storage/message/media_N.db</code></td>
+<td>Voice data</td>
+<td>Voice messages are blobs inside the database, not files</td></tr>
+<tr><td><code>db_storage/biz_message_N.db</code></td>
+<td>Official account messages</td>
+<td>Same format as message_N</td></tr>
+<tr><td><code>db_storage/contact/contact.db</code></td>
+<td>Contacts, labels</td>
+<td>Label membership is protobuf in extra_buffer</td></tr>
+<tr><td><code>db_storage/session/session.db</code></td>
+<td>Session list, unread counts</td>
+<td>Mute state fields differ per platform</td></tr>
+<tr><td><code>msg/attach|video|file/</code></td>
+<td>Media files</td>
+<td>Plaintext, content-addressed, no chat column anywhere</td></tr>
+</table>
+
+<p>The <code>.material</code>, <code>.kvdb</code> and <code>-shm</code> files
+next to the databases are Tencent's own bookkeeping. Leave them alone.</p>
+
+<h2>The encryption envelope</h2>
+
+<p>Each SQLCipher 4 database is regular SQLite pages behind an encryption
+layer with a fixed, learnable layout:</p>
+
+<ul>
+<li>Bytes 0..16 of the file are the <strong>salt</strong>. The key derivation
+consumes it.</li>
+<li>Every 4096-byte page stores its last 80 bytes as reserve data: a 16-byte
+AES IV at offset 4016, and a 64-byte HMAC-SHA512 at offset 4032. The HMAC
+input is the ciphertext of the page plus the page number as a little-endian
+32-bit integer. The page number in the HMAC is the part that trips up every
+first implementation.</li>
+<li>The plaintext body is the first 4032 bytes, decrypted with AES-256-CBC
+under the derived key.</li>
+<li>With a passphrase, the key is PBKDF2-HMAC-SHA512, 256,000 iterations,
+over the passphrase and the salt. WeChat's own databases use raw hex keys
+instead, which skip the KDF entirely.</li>
+</ul>
+
+<p>Verification is how you know a candidate key is real: derive the HMAC key
+for page one, compute the MAC, compare. A wrong key fails this check
+deterministically. This matters more than it sounds, because key capture (a
+later post in this series) produces candidates, not certainties.</p>
+
+<figure data-od-id="figure">
+<pre>page 1 (4096 bytes)
+┌──────────────┬───────────────────────────────┬───────┬──────────┬─────────┐
+│ salt (16B)   │ AES-256-CBC ciphertext        │ IV    │ HMAC-512 │ reserve │
+│              │ (decrypted: SQLite header)    │ (16B) │ (64B)    │ ...80B  │
+└──────────────┴───────────────────────────────┴───────┴──────────┴─────────┘
+ 0              16                              4016    4032       4096</pre>
+<figcaption>Page layout. The SQLite header only appears after
+decryption; the encrypted file starts with the salt instead.</figcaption>
+</figure>
+
+<div class="pull" data-od-id="pull"><p>The WAL file holds the last hours of
+messages. Skip it and your export ends at the last checkpoint, silently.</p></div>
+
+<h2>The WAL, precisely</h2>
+
+<p>SQLite in WAL mode appends new and updated pages to a
+<code>-wal</code> side file. The main database only receives them at
+checkpoints. On an actively used account the WAL holds the most recent
+writes, sometimes hours of them.</p>
+
+<p>The WAL file is a sequence: a 32-byte file header, then frames of
+(24-byte frame header + one page). The frame header carries the page number,
+the database size after commit (non-zero only on the last frame of a
+transaction), and two checksums. The checksums form a chain: each frame's
+checksum incorporates the previous frame's, salted by the file header. A
+frame that fails the chain, or belongs to a transaction after the last
+commit, must not be applied.</p>
+
+<p>Replaying correctly means: walk frames in order, validate the chain,
+collect pages, and stop at the last commit boundary. Frames of an
+uncommitted transaction are discarded. The result is a consistent database
+that includes writes made minutes before you quit WeChat. Replaying wrong
+produces either a corrupt file or a quiet loss of recent history.</p>
+
+<h2>Sharding and per-chat tables</h2>
+
+<p>Inside a message shard, each conversation owns a table named
+<code>Msg_&lt;md5(username)&gt;</code>, where the username is the contact or
+group id. A shard with 405 tables is normal on an old account. Columns that
+matter: <code>local_id</code>, <code>server_id</code>,
+<code>sort_seq</code>, <code>create_time</code>,
+<code>local_type</code> (packed as base and subtype in one 64-bit field),
+<code>real_sender_id</code> resolving through a per-table sender map, and
+<code>message_content</code>, which for non-text types is XML.</p>
+
+<p>Long text columns are stored zstd-compressed by WCDB, Tencent's SQLite
+fork. The blob starts with the zstd magic and carries a declared window
+size; the window size must be sanity-checked before decompression, because a
+declared window can request gigabytes of memory for a small blob.</p>
+
+<p>Shard assignment appears stable per conversation: the same conversation
+lives in the same shard across my account's history. I have not found the
+shard-assignment rule documented anywhere; the tool simply reads all
+shards.</p>
+
+<h2>The resource and FTS side databases</h2>
+
+<p><code>message_resource.db</code> is the bridge between messages and media
+files: a table of messages, a table of resources with protobuf
+<code>packed_info</code> blobs, and a chat-name dictionary. The protobuf
+encodes the resource's md5, which is the media filename on disk. This is how
+a tool can attribute a file to a conversation without parsing message
+bodies. Details in the <a
+href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">mapping
+notes</a>.</p>
+
+<p><code>message_fts.db</code> is a full-text index, 1.2GB on my machine. It
+is rebuildable by the app, which makes it the least precious file in the
+directory.</p>
+
+<h2>What people get wrong, summarized</h2>
+
+<ol>
+<li>"One encrypted database." No: at least a dozen, each with its own
+key.</li>
+<li>"Decrypt the .db and you are done." No: the WAL holds recent writes and
+must be replayed to the last commit boundary.</li>
+<li>"Media files are per-chat." No: they are content-addressed by month; the
+chat mapping lives in a separate protobuf-indexed database.</li>
+<li>"Voice messages are files." No: on 4.x desktop they are blobs inside
+media_N.db.</li>
+<li>"The format is stable." No: it is undocumented, unversioned, and has
+changed twice during the months I watched it.</li>
+</ol>
+
+<p>My rule after a year of watching this directory: fingerprint everything,
+degrade gracefully, and never present a guess as data. The tool built on
+these rules is <a href="https://github.com/liusheng22/wxkit">wxkit</a>; the
+previous post in this series covers the <a
+href="https://liusheng22.github.io/wxkit/blog/reverse-engineering-wechat-local-db.html">building
+decisions</a>, and the next covers <a
+href="https://liusheng22.github.io/wxkit/blog/mapping-media-files-to-chats.html">how
+the media-to-chat mapping was reverse-engineered</a>.</p>
+
+</main>
+
+<footer class="author" data-od-id="author">
+  <div class="avatar">LS</div>
+  <div><strong>Liu Sheng</strong><br>
+  Builds command-line tools in Rust in the evenings; maintains wxkit.</div>
+</footer>
+
+<div class="related" data-od-id="related">
+  <h3>Series</h3>
+  <div class="cards">
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/reverse-engineering-wechat-local-db.html">
+      <div class="thumb"></div><b>1. Building the tool</b>
+      <span>Goal, constraints, five decisions with costs.</span></a>
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/mapping-media-files-to-chats.html">
+      <div class="thumb"></div><b>3. Mapping media files to chats</b>
+      <span>The protobuf index nobody documented.</span></a>
+    <a class="card" href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">
+      <div class="thumb"></div><b>Threat model</b>
+      <span>What the tool touches, what it never will.</span></a>
+  </div>
+</div>
+
+</div>
+</body>
+</html>

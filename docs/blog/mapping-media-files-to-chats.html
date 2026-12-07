@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>No chat column anywhere: how WeChat's media files map back to conversations</title>
+<style>
+  :root{
+    --ink:#1a1d21; --paper:#fcfcf9; --muted:#6b7280; --rule:#d8d5cc; --accent:#0f62fe;
+    --code-bg:#f4f3ee; --hero:#e9e7df;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);
+    font:17px/1.72 Georgia,"Times New Roman",serif;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:680px;margin:0 auto;padding:0 24px}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .masthead{border-bottom:1px solid var(--rule);padding:18px 0;display:flex;
+    justify-content:space-between;align-items:baseline;
+    font:600 13px/1 -apple-system,"Segoe UI",sans-serif}
+  .masthead nav a{color:var(--muted);margin-left:18px}
+  header.article{padding:56px 0 8px}
+  .eyebrow{font:600 12px/1 -apple-system,"Segoe UI",sans-serif;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--muted)}
+  h1{font-size:42px;line-height:1.15;margin:14px 0 12px;font-weight:700;
+    letter-spacing:-.01em}
+  .deck{font-size:20px;line-height:1.5;color:#3f444a;margin:0 0 18px}
+  .byline{font:400 13px/1.6 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    border-top:1px solid var(--rule);padding-top:12px}
+  .hero{margin:28px 0 6px;background:var(--hero);aspect-ratio:16/9;
+    display:flex;align-items:flex-end;color:#3a3f45}
+  .hero pre{margin:0;padding:20px 22px;font:13px/1.5 "SF Mono",Menlo,monospace;
+    white-space:pre-wrap;overflow:hidden;width:100%}
+  .figcap{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  main p{margin:22px 0}
+  h2{font:700 26px/1.25 -apple-system,"Segoe UI",sans-serif;letter-spacing:-.01em;
+    margin:44px 0 10px}
+  .pull{border-left:3px solid var(--accent);padding:6px 0 6px 22px;margin:34px 0}
+  .pull p{font-size:24px;line-height:1.4;margin:0;font-weight:700;color:var(--ink)}
+  figure{margin:30px 0}
+  figure pre{margin:0;background:var(--code-bg);border:1px solid var(--rule);
+    padding:16px 18px;font:13px/1.55 "SF Mono",Menlo,monospace;overflow-x:auto}
+  figcaption{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  blockquote{margin:26px 0;padding:2px 22px;border-left:3px solid var(--rule);
+    color:#3f444a;font-style:italic}
+  ul,ol{padding-left:24px}li{margin:8px 0}
+  code{font:14px "SF Mono",Menlo,monospace;background:var(--code-bg);
+    padding:1px 5px;border-radius:3px}
+  pre code{background:none;padding:0}
+  table{border-collapse:collapse;width:100%;margin:24px 0;
+    font:14px/1.5 -apple-system,"Segoe UI",sans-serif}
+  th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;
+    vertical-align:top}
+  th{background:var(--code-bg);font-weight:600}
+  footer.author{margin-top:52px;border-top:1px solid var(--rule);padding-top:22px;
+    display:flex;gap:16px;align-items:flex-start}
+  .avatar{width:44px;height:44px;border-radius:50%;background:var(--ink);color:#fff;
+    display:flex;align-items:center;justify-content:center;
+    font:600 16px -apple-system,sans-serif;flex:none}
+  .related{margin-top:44px;border-top:1px solid var(--rule);padding-top:24px}
+  .related h3{font:600 13px/1 -apple-system,sans-serif;letter-spacing:.12em;
+    text-transform:uppercase;color:var(--muted)}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .card{border:1px solid var(--rule);padding:12px;font:14px/1.5 -apple-system,sans-serif}
+  .card .thumb{height:64px;background:var(--hero);margin-bottom:10px}
+  .card b{display:block;margin-bottom:4px}
+  .card span{color:var(--muted);font-size:13px}
+  @media(max-width:640px){h1{font-size:32px}.cards{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="masthead" data-od-id="masthead">
+  <div>LIU SHENG</div>
+  <nav><a href="https://github.com/liusheng22/wxkit">wxkit</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/CHANGELOG.md">changelog</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">security</a></nav>
+</div>
+
+<header class="article" data-od-id="headline">
+  <div class="eyebrow">Reverse engineering</div>
+  <h1>No chat column anywhere: mapping WeChat's media files back to their
+  conversations</h1>
+  <p class="deck">36,000 videos, organized by month and a hash that no table
+  explains. The mapping existed in a 416MB database whose most interesting
+  column was a protobuf blob. This is how the join was found, and how far it
+  gets.</p>
+  <div class="byline">Liu Sheng · writes CLI tools in Rust · December 2026</div>
+</header>
+
+<div class="hero" data-od-id="hero">
+<pre>$ python3 -c "import base64,sys; b=bytes.fromhex(sys.argv[1])" \
+    12220A203036636236303965383138643637333730323863613562646134663365323530
+field 2 (34 bytes) {
+  field 1 (32 bytes) = "06cb609e818d6737028ca5bda4f3e250"
+}</pre>
+</div>
+<p class="figcap">The packed_info blob from MessageResourceInfo, decoded. That
+32-character string is the filename on disk.</p>
+
+<main data-od-id="body">
+
+<p>Start with the question that has no answer in the filesystem. On my
+machine, WeChat 4.x for desktop keeps 3,663 videos under
+<code>msg/video/&lt;YYYY-MM&gt;/&lt;md5&gt;.mp4</code>. The directory says
+when the file arrived. The filename is a hash. The database of chat messages
+has no column pointing at any of it. Multiply by images and documents and the
+question becomes: 72GB of media, zero attribution, unless something maps
+it.</p>
+
+<p>This post is the story of finding that something, testing it until it
+broke, and reporting the hit rates as they are instead of as I wished them.
+The working implementation is in <a
+href="https://github.com/liusheng22/wxkit">wxkit</a>; the raw notes are in the
+repository's <a
+href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">mapping
+doc</a>.</p>
+
+<h2>The dead ends, first</h2>
+
+<p>Three approaches failed before the fourth worked, and the failures shaped
+the final design.</p>
+
+<ol>
+<li><strong>Filename heuristics.</strong> The image directory
+<code>msg/attach/&lt;md5(username)&gt;/&lt;month&gt;/Img/&lt;md5&gt;.dat</code>
+looks like it hashes the conversation, and for the download directory it
+does: 943 of 945 directories matched contact md5 hashes exactly. But videos
+live in a global <code>msg/video/&lt;month&gt;/</code> directory with no
+per-chat prefix, and documents are stored by original filename. Heuristics
+die at the first directory boundary.</li>
+<li><strong>Parsing message bodies.</strong> Every image and video message
+carries XML with media references, and the message tables are readable once
+decrypted. But the per-message cost of decoding WCDB-compressed XML across
+millions of rows is high, and the media side still needs a message-level
+key. This is the expensive path, kept as a fallback.</li>
+<li><strong>Trusting the first plausible column.</strong> The resource
+database has a <code>size</code> column and a <code>status</code> column,
+and both tempt you into joining on them. Sizes repeat across resources and
+statuses mean different things per type. The join had to come from the
+packed blobs.</li>
+</ol>
+
+<h2>The find: a protobuf blob that contains the filename</h2>
+
+<p><code>message_resource.db</code> (416MB on my machine) holds two large
+tables. <code>MessageResourceInfo</code>: 1.06 million rows, one per message
+carrying a resource, with a <code>chat_id</code> column and a
+<code>packed_info</code> blob. <code>MessageResourceDetail</code>: 2.89
+million rows, one per resource variant, with <code>type</code>,
+<code>size</code>, <code>create_time</code>, <code>status</code> and its own
+<code>packed_info</code>.</p>
+
+<p>The blobs are protobuf. A 34-byte sample decodes to:</p>
+
+<figure data-od-id="figure">
+<pre>0x12 0x22                    # field 2, length-delimited, 34 bytes
+  0x0a 0x20                  #   field 1, length-delimited, 32 bytes
+    "06cb609e818d6737028ca5bda4f3e250"</pre>
+<figcaption>Field 2 wraps field 1. The inner value is a 32-character hex
+string: the md5 of the resource, which equals the filename on
+disk.</figcaption>
+</figure>
+
+<p>That was the hypothesis. The verification had to be cheap and unforgiving:
+if the md5 equals the on-disk filename, the join exists; if not, back to the
+hex editor.</p>
+
+<h2>Testing the join against the disk itself</h2>
+
+<p>Disks do not lie about their own contents, so the test set was the disk,
+not the database. Build the set of video basenames from
+<code>msg/video/&lt;month&gt;/</code>. Take every
+<code>MessageResourceInfo</code> row with a non-empty
+<code>packed_info</code>. Decode the md5. Compare.</p>
+
+<p>Result: 3,357 of the 3,663 on-disk videos (91.6%) appear in the index.
+The join is real.</p>
+
+<p>The same structure held for images, with a wrinkle. Image files in
+<code>msg/attach/&lt;md5(username)&gt;/&lt;month&gt;/Img/</code> come in four
+variants sharing one stem: the original (no suffix), a small thumbnail
+(<code>_t</code>), a medium thumbnail (<code>_t_M</code>) and a
+high-definition copy (<code>_h</code>). The index md5 matches the stem of
+the original, thumbnails and HD copies of the same resource. The medium
+thumbnails carry their own separate md5 and do not appear in the index;
+those fall back to the directory attribution, which is exact for
+images.</p>
+
+<h2>What the join does not cover</h2>
+
+<p>Honesty section, because a mapping that silently overclaims is worse than
+no mapping:</p>
+
+<ul>
+<li><strong>Videos by bytes:</strong> 63.3% of video <em>bytes</em> are
+attributed, versus 91.6% of <em>files</em>. The unattributed remainder skews
+large and old: content that predates the resource index. A second mapping
+table may exist; I have not found it.</li>
+<li><strong>Chat files:</strong> <code>msg/file/&lt;month&gt;/&lt;original
+filename&gt;</code> maps through a filename field inside
+<code>MessageResourceDetail</code>'s protobuf, and 767 of 1,484 on-disk
+files (52%) are covered. The uncovered half is content whose index rows were
+removed, or files saved before the index existed.</li>
+<li><strong>Type semantics:</strong> the <code>type</code> column packs a
+major and minor code, and I have not enumerated all values. The
+implementation therefore verifies joins by file existence rather than by
+type, which is slower to trust and faster to be right.</li>
+<li><strong>Shared content:</strong> the same md5 can appear under several
+chats, because the same video forwarded to three groups references one
+on-disk file. The report marks these as shared rather than pretending one
+chat owns them.</li>
+</ul>
+
+<blockquote>The metric that matters is not "how many rows joined". It is how
+many files on your disk can be honestly attributed to a conversation. Those
+are different questions, and only the second one survives contact with a
+user.</blockquote>
+
+<h2>Putting it to work</h2>
+
+<p>In wxkit the mapping runs in the storage audit and the cleanup engine.
+The audit attributes every byte to a conversation or an explicit
+"unattributed" bucket; the cleanup uses it to delete a single conversation's
+videos without touching the rest, and to refuse shared-content deletions
+unless you confirm that other chats will lose the media too. The numbers on
+my machine: video attribution 63.3% by bytes, chat files 70.4%, and 150
+files flagged as shared between conversations.</p>
+
+<p>One design note for anyone implementing this: the mapping runs against a
+decrypted snapshot of <code>message_resource.db</code>, which means the tool
+needs that database's key like any other. Capturing it once per account was
+enough; the index updates with new messages, and the snapshot cache
+invalidates on fingerprint change.</p>
+
+<h2>Open questions</h2>
+
+<ul>
+<li>What generates the on-disk md5 for images that never download as
+originals? The medium thumbnails carry distinct hashes not present in the
+index.</li>
+<li>Is there a second index covering pre-2022 media, or does the mapping
+simply begin when the feature shipped?</li>
+<li>Do the <code>type</code> major/minor codes form a documented enum
+anywhere, or only in the app binary?</li>
+</ul>
+
+<p>If you have answered any of these, the issues on <a
+href="https://github.com/liusheng22/wxkit">the repository</a> are open. The
+full field-by-field notes live in the repository's <a
+href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">media
+mapping doc</a>, and the first post in this series covers <a
+href="https://liusheng22.github.io/wxkit/blog/reverse-engineering-wechat-local-db.html">the
+build as a whole</a>.</p>
+
+</main>
+
+<footer class="author" data-od-id="author">
+  <div class="avatar">LS</div>
+  <div><strong>Liu Sheng</strong><br>
+  Builds command-line tools in Rust in the evenings; maintains wxkit.</div>
+</footer>
+
+<div class="related" data-od-id="related">
+  <h3>Series</h3>
+  <div class="cards">
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/reverse-engineering-wechat-local-db.html">
+      <div class="thumb"></div><b>1. Building the tool</b>
+      <span>Goal, constraints, five decisions with costs.</span></a>
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/wechat-4x-local-database-format.html">
+      <div class="thumb"></div><b>2. The format, explained</b>
+      <span>Pages, WAL, sharding, zstd, FTS.</span></a>
+    <a class="card" href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">
+      <div class="thumb"></div><b>Threat model</b>
+      <span>What the tool touches, what it never will.</span></a>
+  </div>
+</div>
+
+</div>
+</body>
+</html>

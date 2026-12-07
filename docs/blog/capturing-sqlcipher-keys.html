@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Three ways to capture a SQLCipher key from WeChat, for your own data</title>
+<style>
+  :root{
+    --ink:#1a1d21; --paper:#fcfcf9; --muted:#6b7280; --rule:#d8d5cc; --accent:#0f62fe;
+    --code-bg:#f4f3ee; --hero:#e9e7df;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);
+    font:17px/1.72 Georgia,"Times New Roman",serif;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:680px;margin:0 auto;padding:0 24px}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .masthead{border-bottom:1px solid var(--rule);padding:18px 0;display:flex;
+    justify-content:space-between;align-items:baseline;
+    font:600 13px/1 -apple-system,"Segoe UI",sans-serif}
+  .masthead nav a{color:var(--muted);margin-left:18px}
+  header.article{padding:56px 0 8px}
+  .eyebrow{font:600 12px/1 -apple-system,"Segoe UI",sans-serif;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--muted)}
+  h1{font-size:42px;line-height:1.15;margin:14px 0 12px;font-weight:700;
+    letter-spacing:-.01em}
+  .deck{font-size:20px;line-height:1.5;color:#3f444a;margin:0 0 18px}
+  .byline{font:400 13px/1.6 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    border-top:1px solid var(--rule);padding-top:12px}
+  .hero{margin:28px 0 6px;background:var(--hero);aspect-ratio:16/9;
+    display:flex;align-items:flex-end;color:#3a3f45}
+  .hero pre{margin:0;padding:20px 22px;font:13px/1.5 "SF Mono",Menlo,monospace;
+    white-space:pre-wrap;overflow:hidden;width:100%}
+  .figcap{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  main p{margin:22px 0}
+  h2{font:700 26px/1.25 -apple-system,"Segoe UI",sans-serif;letter-spacing:-.01em;
+    margin:44px 0 10px}
+  .pull{border-left:3px solid var(--accent);padding:6px 0 6px 22px;margin:34px 0}
+  .pull p{font-size:24px;line-height:1.4;margin:0;font-weight:700;color:var(--ink)}
+  figure{margin:30px 0}
+  figure pre{margin:0;background:var(--code-bg);border:1px solid var(--rule);
+    padding:16px 18px;font:13px/1.55 "SF Mono",Menlo,monospace;overflow-x:auto}
+  figcaption{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  blockquote{margin:26px 0;padding:2px 22px;border-left:3px solid var(--rule);
+    color:#3f444a;font-style:italic}
+  ul,ol{padding-left:24px}li{margin:8px 0}
+  code{font:14px "SF Mono",Menlo,monospace;background:var(--code-bg);
+    padding:1px 5px;border-radius:3px}
+  pre code{background:none;padding:0}
+  table{border-collapse:collapse;width:100%;margin:24px 0;
+    font:14px/1.5 -apple-system,"Segoe UI",sans-serif}
+  th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;
+    vertical-align:top}
+  th{background:var(--code-bg);font-weight:600}
+  footer.author{margin-top:52px;border-top:1px solid var(--rule);padding-top:22px;
+    display:flex;gap:16px;align-items:flex-start}
+  .avatar{width:44px;height:44px;border-radius:50%;background:var(--ink);color:#fff;
+    display:flex;align-items:center;justify-content:center;
+    font:600 16px -apple-system,sans-serif;flex:none}
+  .related{margin-top:44px;border-top:1px solid var(--rule);padding-top:24px}
+  .related h3{font:600 13px/1 -apple-system,sans-serif;letter-spacing:.12em;
+    text-transform:uppercase;color:var(--muted)}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .card{border:1px solid var(--rule);padding:12px;font:14px/1.5 -apple-system,sans-serif}
+  .card .thumb{height:64px;background:var(--hero);margin-bottom:10px}
+  .card b{display:block;margin-bottom:4px}
+  .card span{color:var(--muted);font-size:13px}
+  @media(max-width:640px){h1{font-size:32px}.cards{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="masthead" data-od-id="masthead">
+  <div>LIU SHENG</div>
+  <nav><a href="https://github.com/liusheng22/wxkit">wxkit</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/CHANGELOG.md">changelog</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">security</a></nav>
+</div>
+
+<header class="article" data-od-id="headline">
+  <div class="eyebrow">Lessons learned</div>
+  <h1>Three ways to capture a SQLCipher key from WeChat, for your own data</h1>
+  <p class="deck">Every WeChat 4.x database has its own key, and the keys live
+  in the memory of the app, not on disk. Here is how my tool gets them on
+  macOS, Windows and Linux, what breaks on each platform, and the validation
+  step that keeps wrong candidates out of the key store.</p>
+  <div class="byline">Liu Sheng · writes CLI tools in Rust · December 2026</div>
+</header>
+
+<div class="hero" data-od-id="hero">
+<pre>$ wxkit keys sync --scope chat
+macOS: quit WeChat first. launching a temporary copy for capture...
+  已捕获 4/4: message/message_resource.db
+  keys stored (0600) in ~/Library/Application Support/wxkit/</pre>
+</div>
+<p class="figcap">One capture run per account covers every database whose key
+is missing.</p>
+
+<main data-od-id="body">
+
+<p>The first post in this series described why the chat databases are
+encrypted and how the page format works. This one covers the part nobody
+documents: where the keys come from. Each database file carries its own
+32-byte SQLCipher key, the key exists in plaintext only inside the running
+app's memory, and there are at least a dozen of them per account. Any tool
+that reads this data has to solve capture first, and the answer is different
+on every platform.</p>
+
+<p>The ethical frame before the techniques: everything below operates on the
+user's own machine, against the user's own logged-in account, for the
+purpose of reading the user's own data. The tool stores keys locally with
+file permissions 0600 and never transmits them. The code is open source so
+that claim can be checked.</p>
+
+<h2>What all three platforms share</h2>
+
+<p>Capture produces <em>candidates</em>, not keys. The discriminator is
+cryptographic: for each candidate, derive the HMAC key the way SQLCipher
+would, compute the HMAC of page one with its salt and page number, and
+compare against the 64 bytes stored at the end of that page. A wrong
+candidate fails this check with certainty. Only candidates that verify for a
+specific database get written to the key store, which is why a capture run
+against a dozen databases can report "4 captured, 0 pending" honestly.</p>
+
+<p>The second shared piece is the key store: one JSON file per account, mode
+0600, with each entry bound to the database's salt. Salt rotation (which
+happens when WeChat rebuilds a database) invalidates the stored key and the
+tool reports it as stale instead of pretending otherwise.</p>
+
+<h2>macOS and Linux: quit, relaunch, inject</h2>
+
+<p>macOS code signing blocks straightforward library injection into the
+installed app. The tool's answer: copy the app bundle to a cache directory,
+strip the quarantine attributes, ad-hoc re-sign it, and launch that copy with
+<code>DYLD_INSERT_LIBRARIES</code> pointing at a small capture library. The
+injected library scans the copy's memory for the key derivation inputs and
+writes verified keys to a file the tool reads back.</p>
+
+<p>Two constraints shaped this path. First, WeChat must be fully quit
+beforehand: a second running instance competes for the same local
+databases, and the guard refuses to proceed while the real app is running.
+Second, the copy is disposable: the user logs into the copy, the keys are
+captured from the copy's memory, and the copy is terminated by the tool when
+the capture window closes.</p>
+
+<figure data-od-id="figure">
+<pre>installed WeChat.app
+  │  copy, strip xattr, ad-hoc codesign
+  ▼
+cache/WeChat.app  ◄── DYLD_INSERT_LIBRARIES=capture.dylib
+  │  user logs in; DBs open; keys appear in memory
+  ▼
+keys.tsv (verified per database HMAC) ──► key store (0600)</pre>
+<figcaption>The macOS capture path. The copy never touches the original
+data directory; it only exists long enough for the keys to appear in
+memory.</figcaption>
+</figure>
+
+<p>Linux follows the same quit-and-relaunch shape without the copy: the real
+binary is launched under the injected library, or the tool walks
+<code>/proc</code> to find a running instance the user started manually and
+reads its memory through <code>process_vm_readv</code> after a
+<code>ptrace</code> scope check. The Linux path is the least polished of the
+three because the Linux user base is small; the /proc reader is the piece I
+would rewrite first.</p>
+
+<div class="pull" data-od-id="pull"><p>Windows is the only platform where
+capture works while WeChat is running. The others need the app fully
+quit.</p></div>
+
+<h2>Windows: scan the running process</h2>
+
+<p>Windows keeps keys in the address space of the live process, and the
+process is usually running when users want their data. The tool enumerates
+processes with <code>CreateToolhelp32Snapshot</code>, filters by image name
+against a list that covers the known WeChat executables, then opens each
+candidate and scans committed memory regions for 32-byte candidates that
+verify against the database salts via the page-one HMAC.</p>
+
+<p>The scan is coarse by design: enumerate modules to find heap-backed
+regions, walk them, and let the HMAC validation do the real work. False
+positives are cheap to discard; a 32-byte buffer that happens to be a real
+SQLCipher key for the exact database in the manifest is not a coincidence
+you encounter twice. The capture manifest carries the salt of each pending
+database, so validation is targeted rather than global.</p>
+
+<p>What breaks on Windows: WeChat updates change process names and layouts;
+antivirus software sometimes objects to a process reading another process's
+memory; and the notification-field interpretation problem from the previous
+posts also lives on this platform, though it is unrelated to capture.</p>
+
+<h2>The failure modes I actually hit</h2>
+
+<ol>
+<li><strong>Salt rotation.</strong> WeChat rebuilds databases and the salt
+changes, invalidating stored keys. The tool detects this by comparing the
+file's salt header against the stored entry and reports "stale" instead of
+decrypting garbage. The fix is always another capture run, which is why sync
+is incremental and cheap.</li>
+<li><strong>Lazily opened databases.</strong> The full-text index and the
+resource database only open when the app touches the corresponding feature.
+A capture run right after login misses them. The tool documents this: open
+the favorites panel, scroll a chat, then re-run sync for the remaining
+files.</li>
+<li><strong>The macOS copy trick failing.</strong> Notarization changes and
+gatekeeper updates have each broken the re-sign step once. The fallback is
+capturing from a user-launched instance via the /proc-style reader, which
+exists on macOS for exactly this contingency.</li>
+</ol>
+
+<p>Key rotation is the operational reality behind "keys are captured once":
+in my logs, two message shards needed recapture after a WeChat update. The
+tool treats staleness as a normal state, reports it in every command that
+needs the key, and points at the fix instead of failing with a
+cryptography error.</p>
+
+<h2>What I would tell someone building this</h2>
+
+<ol>
+<li>Validate candidates per database, per salt, before storage. This single
+rule is what makes capture trustworthy; everything else is enumeration.</li>
+<li>Store the salt with the key and treat any mismatch as staleness, not as
+a corrupt key file.</li>
+<li>Make sync incremental. A capture run that re-scans everything wastes the
+user's time and your verification budget.</li>
+<li>Never print or log the key. The store file with 0600 permissions and a
+metrics-only report interface is the whole security story; keep it that way
+in code review.</li>
+<li>Quit checks are a feature. On macOS and Linux, a second running instance
+produces competing states for the same files, and the tool refuses instead
+of racing it.</li>
+</ol>
+
+<p>The tool implementing all three paths is <a
+href="https://github.com/liusheng22/wxkit">wxkit</a>, and the platform code
+is split cleanly in <code>src/platform/</code> if you want to read the
+injection and scanning implementations. The series so far: the <a
+href="https://liusheng22.github.io/wxkit/blog/reverse-engineering-wechat-local-db.html">build
+story</a>, the <a
+href="https://liusheng22.github.io/wxkit/blog/wechat-4x-local-database-format.html">format
+walkthrough</a>, the <a
+href="https://liusheng22.github.io/wxkit/blog/mapping-media-files-to-chats.html">media-to-chat
+mapping</a>, and this one. Comments and corrections are welcome in the
+issues.</p>
+
+</main>
+
+<footer class="author" data-od-id="author">
+  <div class="avatar">LS</div>
+  <div><strong>Liu Sheng</strong><br>
+  Builds command-line tools in Rust in the evenings; maintains wxkit.</div>
+</footer>
+
+<div class="related" data-od-id="related">
+  <h3>Series</h3>
+  <div class="cards">
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/wechat-4x-local-database-format.html">
+      <div class="thumb"></div><b>2. The format, explained</b>
+      <span>Pages, WAL, sharding, zstd, FTS.</span></a>
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/mapping-media-files-to-chats.html">
+      <div class="thumb"></div><b>3. Mapping media files to chats</b>
+      <span>The protobuf index nobody documented.</span></a>
+    <a class="card" href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">
+      <div class="thumb"></div><b>Mapping doc</b>
+      <span>Field-by-field notes with hit rates.</span></a>
+  </div>
+</div>
+
+</div>
+</body>
+</html>
