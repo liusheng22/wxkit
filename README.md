@@ -39,7 +39,7 @@ cargo test
 
 ## Agent Skill
 
-配套 Agent Skill 统一维护在 [liusheng22/skills](https://github.com/liusheng22/skills/tree/main/skills/wxkit)，覆盖聊天记录查询、群聊防折叠摘要、联系人/群成员检索以及收藏表情分组导出：
+配套 Agent Skill 统一维护在 [liusheng22/skills](https://github.com/liusheng22/skills/tree/main/skills/wxkit)，覆盖聊天记录查询、群聊防折叠摘要、联系人/群成员检索、收藏表情分组导出，以及磁盘占用盘点与可回滚的隔离式清理：
 
 ```sh
 npx skills add liusheng22/skills --skill wxkit
