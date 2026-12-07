@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>84GB of WeChat, and the database I had to implement from scratch</title>
+<style>
+  :root{
+    --ink:#1a1d21; --paper:#fcfcf9; --muted:#6b7280; --rule:#d8d5cc; --accent:#0f62fe;
+    --code-bg:#f4f3ee; --hero:#e9e7df;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);
+    font:17px/1.72 Georgia,"Times New Roman",serif;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:680px;margin:0 auto;padding:0 24px}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .masthead{border-bottom:1px solid var(--rule);padding:18px 0;display:flex;
+    justify-content:space-between;align-items:baseline;
+    font:600 13px/1 -apple-system,"Segoe UI",sans-serif}
+  .masthead nav a{color:var(--muted);margin-left:18px}
+  header.article{padding:56px 0 8px}
+  .eyebrow{font:600 12px/1 -apple-system,"Segoe UI",sans-serif;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--muted)}
+  h1{font-size:44px;line-height:1.15;margin:14px 0 12px;font-weight:700;
+    letter-spacing:-.01em}
+  .deck{font-size:20px;line-height:1.5;color:#3f444a;margin:0 0 18px}
+  .byline{font:400 13px/1.6 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    border-top:1px solid var(--rule);padding-top:12px}
+  .hero{margin:28px 0 6px;background:var(--hero);aspect-ratio:16/9;
+    display:flex;align-items:flex-end;color:#3a3f45}
+  .hero pre{margin:0;padding:20px 22px;font:13px/1.5 "SF Mono",Menlo,monospace;
+    white-space:pre-wrap;overflow:hidden;width:100%}
+  .figcap{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  main p{margin:22px 0}
+  h2{font:700 26px/1.25 -apple-system,"Segoe UI",sans-serif;letter-spacing:-.01em;
+    margin:44px 0 10px}
+  .pull{border-left:3px solid var(--accent);padding:6px 0 6px 22px;margin:34px 0}
+  .pull p{font-size:24px;line-height:1.4;margin:0;font-weight:700;color:var(--ink)}
+  figure{margin:30px 0}
+  figure pre{margin:0;background:var(--code-bg);border:1px solid var(--rule);
+    padding:16px 18px;font:13px/1.55 "SF Mono",Menlo,monospace;overflow-x:auto}
+  blockquote{margin:26px 0;padding:2px 22px;border-left:3px solid var(--rule);
+    color:#3f444a;font-style:italic}
+  ul,ol{padding-left:24px}li{margin:8px 0}
+  code{font:14px "SF Mono",Menlo,monospace;background:var(--code-bg);
+    padding:1px 5px;border-radius:3px}
+  pre code{background:none;padding:0}
+  footer.author{margin-top:52px;border-top:1px solid var(--rule);padding-top:22px;
+    display:flex;gap:16px;align-items:flex-start}
+  .avatar{width:44px;height:44px;border-radius:50%;background:var(--ink);color:#fff;
+    display:flex;align-items:center;justify-content:center;
+    font:600 16px -apple-system,sans-serif;flex:none}
+  .related{margin-top:44px;border-top:1px solid var(--rule);padding-top:24px}
+  .related h3{font:600 13px/1 -apple-system,sans-serif;letter-spacing:.12em;
+    text-transform:uppercase;color:var(--muted)}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .card{border:1px solid var(--rule);padding:12px;font:14px/1.5 -apple-system,sans-serif}
+  .card .thumb{height:64px;background:var(--hero);margin-bottom:10px}
+  .card b{display:block;margin-bottom:4px}
+  .card span{color:var(--muted);font-size:13px}
+  @media(max-width:640px){h1{font-size:32px}.cards{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="masthead" data-od-id="masthead">
+  <div>LIU SHENG</div>
+  <nav><a href="https://github.com/liusheng22/wxkit">wxkit</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/CHANGELOG.md">changelog</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">security</a></nav>
+</div>
+
+<header class="article" data-od-id="headline">
+  <div class="eyebrow">Reverse engineering</div>
+  <h1>84GB of WeChat, and the database I had to implement from scratch</h1>
+  <p class="deck">What is actually inside WeChat 4.x's data directory, how to read
+  it without WeChat, and how to delete 19GB of it without touching a single
+  chat bubble.</p>
+  <div class="byline">Liu Sheng · writes CLI tools in Rust · December 2026</div>
+</header>
+
+<div class="hero" data-od-id="hero">
+<pre>$ du -sh xwechat_files
+ 84G     xwechat_files
+$ wxkit storage summary
+ files 1,074,160   logical 83.7GB   thumbnails 824,162
+$ wxkit clean apply --plan first --execute --yes
+ moved 1,007,262 files   18.6GB → quarantine   chat history untouched</pre>
+</div>
+<p class="figcap">Three commands that took three months of format archaeology to make possible.</p>
+
+<main data-od-id="body">
+
+<p>The Finder window said 84.2&nbsp;GB. That was the whole story it was willing to
+tell me. Inside the folder it counted — <code>xwechat_files</code>, where WeChat
+4.x for desktop keeps everything — the names were hashes: <code>msg/attach/3a1693ab…/2024-08/Img/c7d07af6….dat</code>.
+Eight hundred thousand files whose only readable content was a filename I
+couldn't decode and a directory I couldn't attribute to any person.</p>
+
+<p>WeChat is the default messaging app for a very large number of people, and
+on desktop it quietly becomes one of the largest consumers of disk you own.
+Its built-in "storage manager" offers a number and a button. The number is
+always smaller than the folder. The button, in my measurements, reclaims
+roughly 2GB from an 84GB directory — most of it thumbnails — while the videos,
+the forwarded documents, and a million small files stay exactly where they
+are. And the database itself does not shrink after cleanup, because SQLite
+doesn't return freed pages to the operating system unless you rebuild it.</p>
+
+<p>So I did what you're not supposed to do: I opened the encrypted databases
+with a hex editor, worked out the format, and wrote a tool. This post is the
+map of what's inside, what I had to implement, and the parts I still don't
+fully understand. The tool is called <a href="https://github.com/liusheng22/wxkit">wxkit</a>
+(MIT, macOS/Windows/Linux); everything below is documented in the repository,
+including a threat model, because a program that touches this data should
+have to explain itself.</p>
+
+<h2>The directory is three cities, not one</h2>
+
+<p>The first useful discovery is that <code>xwechat_files/&lt;wxid&gt;</code> is
+not one system. It is three, with completely different rules:</p>
+
+<ol>
+<li><strong>The databases.</strong> <code>db_storage/</code> holds the chat
+history — SQLCipher-encrypted SQLite, sharded across files like
+<code>message_0.db</code> through <code>message_7.db</code>, plus a full-text
+index, a resource index, and voice blobs stored <em>inside</em> the database
+rather than on disk. On my machine: 9.4GB, of which 1.2GB is the full-text
+index.</li>
+<li><strong>The media filesystem.</strong> <code>msg/attach</code>,
+<code>msg/video</code>, <code>msg/file</code> — 72GB of original images,
+videos, documents, and thumbnails, organized by resource hash and month, with
+no column anywhere that says which conversation a file belongs to.</li>
+<li><strong>The regenerable residue.</strong> Caches, temp files, a
+full-text index you can rebuild, and 824,162 medium thumbnails — 7.3GB of
+little JPEGs, one per image message ever rendered.</li>
+</ol>
+
+<p>The cleanup strategy follows directly. Databases: never touch. Media: the
+only place where real space lives, and the only place where deleting
+something is a real decision. Residue: safe to remove, and it mostly comes
+back, which is fine — that's what residue is.</p>
+
+<h2>SQLCipher 4, implemented with three Rust crates</h2>
+
+<p>The chat databases are SQLCipher 4: stock SQLite pages, encrypted, with a
+per-page authentication layer. The usual way to read one is to link the
+SQLCipher library. I didn't want a C dependency in a tool whose entire selling
+point is "one static binary you can audit", so the decryption became a
+from-scratch implementation over three small crates — <code>aes</code>,
+<code>cbc</code>, <code>hmac</code> — which turns out to be less scary than it
+sounds because the format is regular:</p>
+
+<ul>
+<li>The first 16 bytes of page one are the <strong>salt</strong>. Everything
+else is derived from it.</li>
+<li>With a passphrase, the key is the SQLCipher&nbsp;4 default: PBKDF2-HMAC-SHA512,
+256,000 iterations. WeChat also supports raw hex keys, which skip that step.</li>
+<li>Every 4096-byte page reserves its last 80 bytes: a 16-byte IV and a
+64-byte HMAC-SHA512. The HMAC covers the ciphertext of the page plus the
+page number, so pages can't be shuffled between files.</li>
+<li>The plaintext body is AES-256-CBC over the first 4032 bytes.</li>
+</ul>
+
+<p>Getting the key is a separate problem, and it is a platform problem. On
+Windows the key lives in the memory of a running WeChat process. On macOS and
+Linux my tool needs WeChat fully quit, then launches a throwaway copy of the
+app with an injected library that scans memory while the user logs in — the
+keys exist in memory the moment the databases are opened. Keys are validated
+against the HMAC of page one before being stored, which is how the tool knows
+a captured key is real and not just a 32-byte coincidence.</p>
+
+<div class="pull" data-od-id="pull"><p>The WAL file is the part everyone
+gets wrong. Decrypting the .db file is not enough.</p></div>
+
+<h2>WAL, or why "just decrypt the file" gives you stale data</h2>
+
+<p>SQLite in WAL mode writes new pages to a side log, the <code>-wal</code>
+file, and only periodically checkpoints them back into the main database. On
+an actively used WeChat, a large fraction of the most recent messages —
+sometimes hours of them — exist only in the WAL. The file itself is a
+sequence of frames: a 24-byte header per frame, then a page, then a running
+salted checksum chain that ties each frame to the previous one. A frame whose
+header carries a non-zero "database size after commit" marks the end of a
+transaction.</p>
+
+<p>The trap is that replaying <em>every</em> frame can produce a torn state:
+frames after the last commit belong to an unfinished transaction. My replay
+walks the chain, validates each checksum, and applies only frames up to the
+last commit boundary. It also has to handle the frames that resize the
+database. Get this wrong and your export quietly ends at last Tuesday. Get it
+right and a snapshot taken while WeChat is closed contains everything,
+including messages written minutes before.</p>
+
+<h2>A million files, and no chat column anywhere</h2>
+
+<p>Reading the messages turned out to be the easy part. The hard question was
+the one the disk layout refuses to answer: <em>this 38MB video — which
+conversation is it from?</em></p>
+
+<p>Messages are sharded across databases, and within each database each
+conversation gets its own table named <code>Msg_&lt;md5(username)&gt;</code>.
+That part is legible once you notice it — <code>md5</code> of the contact's
+username, and the contact table is right there in <code>contact.db</code>.
+Media is a different animal. Images live under
+<code>msg/attach/&lt;md5(username)&gt;/&lt;month&gt;/Img/&lt;md5&gt;.dat</code>,
+videos under <code>msg/video/&lt;month&gt;/&lt;md5&gt;.mp4</code>, documents
+under <code>msg/file/&lt;month&gt;/&lt;original filename&gt;</code>. The
+directory gives you the month. The filename gives you a hash. Nothing, anywhere,
+says which conversation received the file.</p>
+
+<p>The answer was in a database I had initially ignored:
+<code>message_resource.db</code>, 416MB, with a table of 1.06 million rows
+and a <code>packed_info</code> blob column that turned out to be protobuf.
+Inside it: <code>{2: {1: "&lt;32-hex md5&gt;"}}</code> — the resource's md5,
+which is the <em>filename on disk</em>. A second table maps every message to
+a chat id, and a third table is the chat id dictionary. Two joins later,
+91.6% of the videos on my disk were attributable to a specific conversation,
+by file count; 70% of chat-file bytes. The rest — mostly older content that
+predates the index — stays honestly labeled "unattributed" rather than being
+guessed at.</p>
+
+<p>The scale numbers, since they drove every design decision: 1,074,160 files
+across 38,614 directories. 405 per-chat message tables in one shard alone.
+945 media directories matching contact hashes. 5,702 files shared between
+conversations through hard links, which is WeChat's own deduplication — and
+the reason my cleanup has to treat hard-link groups as all-or-nothing
+units.</p>
+
+<figure data-od-id="figure">
+<pre>$ sqlite3 message_0.db "SELECT name, sum(pgsize) FROM dbstat
+  WHERE name LIKE 'Msg_%' GROUP BY name ORDER BY 2 DESC LIMIT 3"
+Msg_fcc21e5b…   162.4 MB
+Msg_3030ca97…   146.5 MB
+Msg_912e4aaa…    36.9 MB
+
+$ # each of those is one conversation's share of the database</pre>
+<figcaption>Per-conversation database bytes via SQLite's dbstat virtual
+table — the chat side of the storage report.</figcaption>
+</figure>
+
+<h2>Deleting without regret</h2>
+
+<p>Reading is reversible by definition. Deletion is where tools like this
+earn or lose trust, and the design follows one rule: <strong>the tool never
+deletes; it moves, and it can always move back.</strong></p>
+
+<p>Every cleanup candidate is first saved as a plan — a JSONL manifest with a
+full identity fingerprint per file: size, modification time with nanosecond
+precision, creation time, device and inode, link count, and the conversation
+attribution. Applying the plan re-walks and re-validates every fingerprint;
+files that changed since approval are skipped, not forced. Approved files are
+renamed into a quarantine directory on the same volume — a rename is atomic,
+instant, and free — with the manifest kept beside them. <code>restore</code>
+moves everything back and never overwrites an existing file.
+<code>gc --force</code> is the only command in the entire tool that destroys
+data, and it asks twice, shows exactly what it will remove, and refuses to
+run while the chat databases or a rollback-conflict directory could be
+affected.</p>
+
+<p>On my machine the suggested set — medium thumbnails, high-definition
+duplicates of images I had clicked to view, caches — came to 18.6GB, 1,007,262
+files. After the move, the Finder number dropped accordingly, and the chat
+bubbles for those images still show their small previews, because the
+originals stayed. The ones whose originals are gone show the familiar
+"expired" placeholder, same as if WeChat itself had cleaned them.</p>
+
+<blockquote>One million files is the detail that changed my mind about the
+whole problem. This was never a "big file" problem. It is a
+one-million-small-files problem, which is why every tool that only looks at
+large files fails at it.</blockquote>
+
+<h2>What I still don't know</h2>
+
+<p>An honest map includes the blank regions. Current state of mine:</p>
+
+<ul>
+<li><strong>Windows notification fields.</strong> Unread and mute states come
+from fields whose interpretation differs between public implementations. On
+macOS I can determine them; on Windows group chats are labeled "unknown"
+unless the user confirms which layout their build uses. I suspect this is
+knowable with more samples.</li>
+<li><strong>The attribution ceiling.</strong> 63% of video bytes map back to
+a conversation; the rest predates the resource index. There may be a second
+mapping table I haven't found.</li>
+<li><strong>Windows hard-link identity.</strong> The stable Rust API for file
+indexes on Windows isn't there yet, so deduplication statistics are disabled
+on that platform, pending a small FFI layer.</li>
+<li><strong>What WeChat changes next.</strong> Every format here is
+unversioned from the app's perspective. The tool fingerprints the directory
+layout and degrades to read-only statistics when something changes shape,
+but a major update will cost a re-walk.</li>
+</ul>
+
+<p>All of it is written down in the repository — the <a
+href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">resource
+mapping notes</a>, the <a
+href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">threat
+model</a>, and the <a
+href="https://github.com/liusheng22/wxkit/blob/main/docs/architecture.md">architecture
+and glossary</a> — because a tool that handles this data should show its
+work.</p>
+
+</main>
+
+<footer class="author" data-od-id="author">
+  <div class="avatar">LS</div>
+  <div><strong>Liu Sheng</strong><br>
+  Builds command-line tools in Rust; maintains wxkit. Believes storage
+  tools should be reversible by default. Find him in the GitHub issues of
+  the link above.</div>
+</footer>
+
+<div class="related" data-od-id="related">
+  <h3>Related</h3>
+  <div class="cards">
+    <a class="card" href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">
+      <div class="thumb"></div>
+      <b>Media resource mapping notes</b>
+      <span>The protobuf index, field by field, with hit rates.</span></a>
+    <a class="card" href="https://github.com/liusheng22/wxkit/blob/main/docs/architecture.md">
+      <div class="thumb"></div>
+      <b>Architecture and data formats</b>
+      <span>Modules, batch format v2, snapshot format, glossary.</span></a>
+    <a class="card" href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">
+      <div class="thumb"></div>
+      <b>Threat model</b>
+      <span>What the tool touches, what it never will.</span></a>
+  </div>
+</div>
+
+</div>
+</body>
+</html>
