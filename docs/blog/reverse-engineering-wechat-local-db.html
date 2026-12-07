@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>84GB of WeChat, and the database I had to implement from scratch</title>
+<title>WeChat keeps your chat history on your disk. Here is how I built the tool that reads it.</title>
 <style>
   :root{
     --ink:#1a1d21; --paper:#fcfcf9; --muted:#6b7280; --rule:#d8d5cc; --accent:#0f62fe;
@@ -23,7 +23,7 @@
   header.article{padding:56px 0 8px}
   .eyebrow{font:600 12px/1 -apple-system,"Segoe UI",sans-serif;letter-spacing:.14em;
     text-transform:uppercase;color:var(--muted)}
-  h1{font-size:44px;line-height:1.15;margin:14px 0 12px;font-weight:700;
+  h1{font-size:42px;line-height:1.15;margin:14px 0 12px;font-weight:700;
     letter-spacing:-.01em}
   .deck{font-size:20px;line-height:1.5;color:#3f444a;margin:0 0 18px}
   .byline{font:400 13px/1.6 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
@@ -37,17 +37,25 @@
   main p{margin:22px 0}
   h2{font:700 26px/1.25 -apple-system,"Segoe UI",sans-serif;letter-spacing:-.01em;
     margin:44px 0 10px}
+  h3{font:700 19px/1.3 -apple-system,"Segoe UI",sans-serif;margin:30px 0 8px}
   .pull{border-left:3px solid var(--accent);padding:6px 0 6px 22px;margin:34px 0}
   .pull p{font-size:24px;line-height:1.4;margin:0;font-weight:700;color:var(--ink)}
   figure{margin:30px 0}
   figure pre{margin:0;background:var(--code-bg);border:1px solid var(--rule);
     padding:16px 18px;font:13px/1.55 "SF Mono",Menlo,monospace;overflow-x:auto}
+  figcaption{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
   blockquote{margin:26px 0;padding:2px 22px;border-left:3px solid var(--rule);
     color:#3f444a;font-style:italic}
   ul,ol{padding-left:24px}li{margin:8px 0}
   code{font:14px "SF Mono",Menlo,monospace;background:var(--code-bg);
     padding:1px 5px;border-radius:3px}
   pre code{background:none;padding:0}
+  table{border-collapse:collapse;width:100%;margin:24px 0;
+    font:14px/1.5 -apple-system,"Segoe UI",sans-serif}
+  th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;
+    vertical-align:top}
+  th{background:var(--code-bg);font-weight:600}
   footer.author{margin-top:52px;border-top:1px solid var(--rule);padding-top:22px;
     display:flex;gap:16px;align-items:flex-start}
   .avatar{width:44px;height:44px;border-radius:50%;background:var(--ink);color:#fff;
@@ -75,243 +83,252 @@
 </div>
 
 <header class="article" data-od-id="headline">
-  <div class="eyebrow">Reverse engineering</div>
-  <h1>84GB of WeChat, and the database I had to implement from scratch</h1>
-  <p class="deck">What is actually inside WeChat 4.x's data directory, how to read
-  it without WeChat, and how to delete 19GB of it without touching a single
-  chat bubble.</p>
-  <div class="byline">Liu Sheng · writes CLI tools in Rust · December 2026</div>
+  <div class="eyebrow">How we built it</div>
+  <h1>WeChat keeps your chat history on your disk. Here is how I built the tool that reads it.</h1>
+  <p class="deck">wxkit is a command line tool that reads, audits and safely
+  cleans the data WeChat 4.x stores on your computer. This post covers the
+  goal, the constraints that shaped every decision, and five decisions with
+  their costs. All numbers come from one machine: 84GB, 1,074,160 files,
+  tool version 0.5.0, measured in December 2026.</p>
+  <div class="byline">Liu Sheng · solo developer, evenings and weekends · December 2026</div>
 </header>
 
 <div class="hero" data-od-id="hero">
 <pre>$ du -sh xwechat_files
  84G     xwechat_files
-$ wxkit storage summary
- files 1,074,160   logical 83.7GB   thumbnails 824,162
-$ wxkit clean apply --plan first --execute --yes
- moved 1,007,262 files   18.6GB → quarantine   chat history untouched</pre>
+$ wxkit storage chats --top 3
+ 某私聊      16.0 GB
+ 某私聊       4.6 GB
+ 某群聊       3.4 GB
+$ wxkit messages search "采购合同"
+ 2026-11-25  老周   [文件] 采购合同-v7.docx  2.1MB</pre>
 </div>
-<p class="figcap">Three commands that took three months of format archaeology to make possible.</p>
+<p class="figcap">The audit that found who owns each byte, and the search that
+reads what was already there. Outputs anonymized.</p>
 
 <main data-od-id="body">
 
-<p>The Finder window said 84.2&nbsp;GB. That was the whole story it was willing to
-tell me. Inside the folder it counted — <code>xwechat_files</code>, where WeChat
-4.x for desktop keeps everything — the names were hashes: <code>msg/attach/3a1693ab…/2024-08/Img/c7d07af6….dat</code>.
-Eight hundred thousand files whose only readable content was a filename I
-couldn't decode and a directory I couldn't attribute to any person.</p>
+<h2>The goal, in user terms</h2>
 
-<p>WeChat is the default messaging app for a very large number of people, and
-on desktop it quietly becomes one of the largest consumers of disk you own.
-Its built-in "storage manager" offers a number and a button. The number is
-always smaller than the folder. The button, in my measurements, reclaims
-roughly 2GB from an 84GB directory — most of it thumbnails — while the videos,
-the forwarded documents, and a million small files stay exactly where they
-are. And the database itself does not shrink after cleanup, because SQLite
-doesn't return freed pages to the operating system unless you rebuild it.</p>
-
-<p>So I did what you're not supposed to do: I opened the encrypted databases
-with a hex editor, worked out the format, and wrote a tool. This post is the
-map of what's inside, what I had to implement, and the parts I still don't
-fully understand. The tool is called <a href="https://github.com/liusheng22/wxkit">wxkit</a>
-(MIT, macOS/Windows/Linux); everything below is documented in the repository,
-including a threat model, because a program that touches this data should
-have to explain itself.</p>
-
-<h2>The directory is three cities, not one</h2>
-
-<p>The first useful discovery is that <code>xwechat_files/&lt;wxid&gt;</code> is
-not one system. It is three, with completely different rules:</p>
+<p>WeChat for desktop stores everything on your computer: every message, every
+image, every document, encrypted and scattered across a directory your tools
+cannot read. Three things should follow from that, and none of them existed:</p>
 
 <ol>
-<li><strong>The databases.</strong> <code>db_storage/</code> holds the chat
-history — SQLCipher-encrypted SQLite, sharded across files like
-<code>message_0.db</code> through <code>message_7.db</code>, plus a full-text
-index, a resource index, and voice blobs stored <em>inside</em> the database
-rather than on disk. On my machine: 9.4GB, of which 1.2GB is the full-text
-index.</li>
-<li><strong>The media filesystem.</strong> <code>msg/attach</code>,
-<code>msg/video</code>, <code>msg/file</code> — 72GB of original images,
-videos, documents, and thumbnails, organized by resource hash and month, with
-no column anywhere that says which conversation a file belongs to.</li>
-<li><strong>The regenerable residue.</strong> Caches, temp files, a
-full-text index you can rebuild, and 824,162 medium thumbnails — 7.3GB of
-little JPEGs, one per image message ever rendered.</li>
+<li>Find a message from last March, across every conversation, without
+opening WeChat.</li>
+<li>Learn which conversation ate the disk space, before deleting anything.</li>
+<li>Delete the safe parts without a tool that might corrupt the rest.</li>
 </ol>
 
-<p>The cleanup strategy follows directly. Databases: never touch. Media: the
-only place where real space lives, and the only place where deleting
-something is a real decision. Residue: safe to remove, and it mostly comes
-back, which is fine — that's what residue is.</p>
+<p>A spreadsheet of features does not define a product. A user sentence does:
+<em>my chat history is already on this disk, encrypted but mine, and I should
+be able to read it and clean around it.</em></p>
 
-<h2>SQLCipher 4, implemented with three Rust crates</h2>
+<h2>The constraints that shaped everything</h2>
 
-<p>The chat databases are SQLCipher 4: stock SQLite pages, encrypted, with a
-per-page authentication layer. The usual way to read one is to link the
-SQLCipher library. I didn't want a C dependency in a tool whose entire selling
-point is "one static binary you can audit", so the decryption became a
-from-scratch implementation over three small crates — <code>aes</code>,
-<code>cbc</code>, <code>hmac</code> — which turns out to be less scary than it
-sounds because the format is regular:</p>
+<p>Constraints first, because they explain every decision below.</p>
 
 <ul>
-<li>The first 16 bytes of page one are the <strong>salt</strong>. Everything
-else is derived from it.</li>
-<li>With a passphrase, the key is the SQLCipher&nbsp;4 default: PBKDF2-HMAC-SHA512,
-256,000 iterations. WeChat also supports raw hex keys, which skip that step.</li>
-<li>Every 4096-byte page reserves its last 80 bytes: a 16-byte IV and a
-64-byte HMAC-SHA512. The HMAC covers the ciphertext of the page plus the
-page number, so pages can't be shuffled between files.</li>
-<li>The plaintext body is AES-256-CBC over the first 4032 bytes.</li>
+<li><strong>One person, evenings.</strong> Anything needing weeks of
+continuous work was out.</li>
+<li><strong>No C dependencies.</strong> The selling point is a single static
+binary you can audit. Linking SQLCipher would have been faster and would have
+killed that.</li>
+<li><strong>Read-only on the WeChat directory.</strong> Non-negotiable. All
+decryption happens on copies in the tool's own cache.</li>
+<li><strong>Keys exist only at runtime.</strong> They live in WeChat's memory
+and must be captured per platform, then validated before storage.</li>
+<li><strong>The formats are undocumented and unversioned.</strong> WeChat
+updates can change anything. The tool has to detect that and fail safe.</li>
+<li><strong>Chinese text everywhere.</strong> Message bodies use WCDB's
+zstd-compressed columns; sort keys and identifiers are UTF-8 md5 hashes.</li>
 </ul>
 
-<p>Getting the key is a separate problem, and it is a platform problem. On
-Windows the key lives in the memory of a running WeChat process. On macOS and
-Linux my tool needs WeChat fully quit, then launches a throwaway copy of the
-app with an injected library that scans memory while the user logs in — the
-keys exist in memory the moment the databases are opened. Keys are validated
-against the HMAC of page one before being stored, which is how the tool knows
-a captured key is real and not just a 32-byte coincidence.</p>
+<p>One constraint I gave myself: every number in this post is from the audit
+of a single real account, run with wxkit 0.5.0 in December 2026. Where a
+claim is a judgement instead of a measurement, the text says so.</p>
 
-<div class="pull" data-od-id="pull"><p>The WAL file is the part everyone
-gets wrong. Decrypting the .db file is not enough.</p></div>
-
-<h2>WAL, or why "just decrypt the file" gives you stale data</h2>
-
-<p>SQLite in WAL mode writes new pages to a side log, the <code>-wal</code>
-file, and only periodically checkpoints them back into the main database. On
-an actively used WeChat, a large fraction of the most recent messages —
-sometimes hours of them — exist only in the WAL. The file itself is a
-sequence of frames: a 24-byte header per frame, then a page, then a running
-salted checksum chain that ties each frame to the previous one. A frame whose
-header carries a non-zero "database size after commit" marks the end of a
-transaction.</p>
-
-<p>The trap is that replaying <em>every</em> frame can produce a torn state:
-frames after the last commit belong to an unfinished transaction. My replay
-walks the chain, validates each checksum, and applies only frames up to the
-last commit boundary. It also has to handle the frames that resize the
-database. Get this wrong and your export quietly ends at last Tuesday. Get it
-right and a snapshot taken while WeChat is closed contains everything,
-including messages written minutes before.</p>
-
-<h2>A million files, and no chat column anywhere</h2>
-
-<p>Reading the messages turned out to be the easy part. The hard question was
-the one the disk layout refuses to answer: <em>this 38MB video — which
-conversation is it from?</em></p>
-
-<p>Messages are sharded across databases, and within each database each
-conversation gets its own table named <code>Msg_&lt;md5(username)&gt;</code>.
-That part is legible once you notice it — <code>md5</code> of the contact's
-username, and the contact table is right there in <code>contact.db</code>.
-Media is a different animal. Images live under
-<code>msg/attach/&lt;md5(username)&gt;/&lt;month&gt;/Img/&lt;md5&gt;.dat</code>,
-videos under <code>msg/video/&lt;month&gt;/&lt;md5&gt;.mp4</code>, documents
-under <code>msg/file/&lt;month&gt;/&lt;original filename&gt;</code>. The
-directory gives you the month. The filename gives you a hash. Nothing, anywhere,
-says which conversation received the file.</p>
-
-<p>The answer was in a database I had initially ignored:
-<code>message_resource.db</code>, 416MB, with a table of 1.06 million rows
-and a <code>packed_info</code> blob column that turned out to be protobuf.
-Inside it: <code>{2: {1: "&lt;32-hex md5&gt;"}}</code> — the resource's md5,
-which is the <em>filename on disk</em>. A second table maps every message to
-a chat id, and a third table is the chat id dictionary. Two joins later,
-91.6% of the videos on my disk were attributable to a specific conversation,
-by file count; 70% of chat-file bytes. The rest — mostly older content that
-predates the index — stays honestly labeled "unattributed" rather than being
-guessed at.</p>
-
-<p>The scale numbers, since they drove every design decision: 1,074,160 files
-across 38,614 directories. 405 per-chat message tables in one shard alone.
-945 media directories matching contact hashes. 5,702 files shared between
-conversations through hard links, which is WeChat's own deduplication — and
-the reason my cleanup has to treat hard-link groups as all-or-nothing
-units.</p>
+<h2>The architecture in one diagram</h2>
 
 <figure data-od-id="figure">
-<pre>$ sqlite3 message_0.db "SELECT name, sum(pgsize) FROM dbstat
-  WHERE name LIKE 'Msg_%' GROUP BY name ORDER BY 2 DESC LIMIT 3"
-Msg_fcc21e5b…   162.4 MB
-Msg_3030ca97…   146.5 MB
-Msg_912e4aaa…    36.9 MB
-
-$ # each of those is one conversation's share of the database</pre>
-<figcaption>Per-conversation database bytes via SQLite's dbstat virtual
-table — the chat side of the storage report.</figcaption>
+<pre>platform/      data roots, key capture (DYLD injection / process scan / /proc),
+               volume free space
+    │
+core/          account discovery, key store (0600), pure-Rust SQLCipher 4 page
+    │          decryption, transaction-aware WAL replay, snapshot cache with
+    │          fingerprints, path fences
+    │
+domain/        contacts, messages, sessions, favorites, emoji, storage audit,
+    │          resource attribution, cleanup engine, plans, snapshots
+    │
+cli.rs         command surface, every command has --json</pre>
+<figcaption>Four layers. platform knows the operating system; domain knows
+WeChat; core knows cryptography and files; cli knows nothing.</figcaption>
 </figure>
 
-<h2>Deleting without regret</h2>
+<p>The snapshot pipeline is the load-bearing path: an encrypted database, its
+WAL file, a fingerprint of both, and a decrypted copy in the tool's own cache.
+Every read command runs against that copy, never against the original. The
+original databases are opened zero times for writing; the folder-level
+permissions on the WeChat directory never change.</p>
 
-<p>Reading is reversible by definition. Deletion is where tools like this
-earn or lose trust, and the design follows one rule: <strong>the tool never
-deletes; it moves, and it can always move back.</strong></p>
+<h2>Five decisions, with their costs</h2>
 
-<p>Every cleanup candidate is first saved as a plan — a JSONL manifest with a
-full identity fingerprint per file: size, modification time with nanosecond
-precision, creation time, device and inode, link count, and the conversation
-attribution. Applying the plan re-walks and re-validates every fingerprint;
-files that changed since approval are skipped, not forced. Approved files are
-renamed into a quarantine directory on the same volume — a rename is atomic,
-instant, and free — with the manifest kept beside them. <code>restore</code>
-moves everything back and never overwrites an existing file.
-<code>gc --force</code> is the only command in the entire tool that destroys
-data, and it asks twice, shows exactly what it will remove, and refuses to
-run while the chat databases or a rollback-conflict directory could be
-affected.</p>
+<h3>1. Implement SQLCipher 4 in pure Rust instead of linking it</h3>
 
-<p>On my machine the suggested set — medium thumbnails, high-definition
-duplicates of images I had clicked to view, caches — came to 18.6GB, 1,007,262
-files. After the move, the Finder number dropped accordingly, and the chat
-bubbles for those images still show their small previews, because the
-originals stayed. The ones whose originals are gone show the familiar
-"expired" placeholder, same as if WeChat itself had cleaned them.</p>
+<p>Options were: link the SQLCipher library (fast, adds a C dependency and a
+build matrix per platform), shell out to a sqlcipher binary (worse: an
+external tool users must install), or implement the page format over three
+small Rust crates (aes, cbc, hmac).</p>
 
-<blockquote>One million files is the detail that changed my mind about the
-whole problem. This was never a "big file" problem. It is a
-one-million-small-files problem, which is why every tool that only looks at
-large files fails at it.</blockquote>
+<p>I chose implementation. The format is regular: the first 16 bytes of the
+file are the salt; with a passphrase the key is PBKDF2-HMAC-SHA512 at
+SQLCipher 4's default 256,000 iterations, and WeChat's own databases carry
+raw hex keys that skip that; each 4096-byte page ends with a 16-byte IV and a
+64-byte HMAC-SHA512 over the ciphertext plus the page number as a
+little-endian integer; the body is AES-256-CBC over the first 4032
+bytes.</p>
 
-<h2>What I still don't know</h2>
+<p>The cost: an afternoon lost to one detail. The HMAC input includes the
+page number, which you only notice after your first verified page fails and
+you re-read the reference implementation. And the cost continues: when
+SQLCipher changes its defaults, my implementation changes with it. What I
+bought: a 4MB static binary, no build matrix, and cryptography a reviewer can
+read in one sitting.</p>
 
-<p>An honest map includes the blank regions. Current state of mine:</p>
+<h3>2. Replay the WAL to the last commit, not to the last frame</h3>
+
+<p>SQLite in WAL mode writes new pages to a side file and checkpoints
+periodically. On an active account, hours of recent messages exist only
+there. The WAL file is a chain of frames: 24-byte header, page image, running
+salted checksums, with a frame carrying a non-zero database-size field marking
+a commit.</p>
+
+<p>The options were to ignore the WAL (fast, loses recent messages), replay
+every frame (dangerous: frames after the last commit belong to a transaction
+that never finished, and applying them can tear the database), or replay up
+to the last commit with per-frame checksum validation. I chose the third.</p>
+
+<p>The cost: the checksum chain is salted per WAL generation and each frame's
+checksum depends on the previous frame's, so you cannot parallelize or skip.
+What it bought: snapshots taken while WeChat is closed include messages
+written minutes before quitting. Without this, exports quietly end at the
+last checkpoint, and users discover it months later.</p>
+
+<h3>3. Attribute media to chats through a protobuf index instead of filename
+guessing</h3>
+
+<p>Messages turned out to be the legible half. Sharded databases, each
+conversation owning a table named <code>Msg_&lt;md5(username)&gt;</code>: once
+seen, obvious. Media was the puzzle. 72GB under <code>msg/</code>, organized
+by resource hash and month, and no column anywhere names the conversation.</p>
+
+<p>Options: filename heuristics (too weak), parsing every message body for
+media references (expensive and lossy), or finding the mapping table. The
+mapping lived in <code>message_resource.db</code>: 416MB, a 1.06-million-row
+table, and a <code>packed_info</code> column that is protobuf containing
+<code>{2: {1: "&lt;32-hex md5&gt;"}}</code>. That md5 is the filename on disk.
+A sibling table maps messages to chats; a dictionary table names the
+chats.</p>
+
+<p>The cost: a reverse-engineering project inside the project, and a ceiling.
+91.6% of video files on disk map back to a conversation by count, 63% by
+bytes; content older than the index stays unattributed, and the report says
+so instead of guessing. The alternative would have been silent wrong
+attribution, which is worse: a user deletes "the group they meant" and hits
+the wrong files.</p>
+
+<h3>4. Make cleanup a plan with fingerprints, not a delete button</h3>
+
+<p>The tempting design is a delete command with filters. The risk is that a
+filter runs at scan time and the filesystem disagrees at execution time. So
+cleanup became a two-phase contract: a plan saves a manifest where every file
+carries size, mtime with nanoseconds, creation time, device, inode, link
+count, and conversation attribution. Applying the plan re-walks and rechecks
+every fingerprint; anything that changed is skipped and reported.</p>
+
+<p>Approved files move into a quarantine directory on the same volume. Rename
+is atomic and instant. Nothing is deleted: <code>restore</code> returns files
+and never overwrites, and a separate, double-confirmed command is the only
+destructive step. Chat databases and backups are permanently outside the
+candidate set, and the guard for a running WeChat process runs at plan time
+and again before the first rename.</p>
+
+<p>The cost: more disk while a plan sits in quarantine, and slower execution
+than a delete would be. On one machine the suggested set moved 1,007,262
+files, 18.6GB, in quarantine. What it bought: the difference between a tool
+users trust and a tool users back up before running.</p>
+
+<h3>5. Expose uncertainty instead of guessing on Windows</h3>
+
+<p>Unread and mute states come from database fields whose interpretation
+differs between public implementations on Windows. Two open-source projects
+read the same column and disagree about which value means muted.</p>
+
+<p>Options: pick one interpretation and look confident, or expose a
+<code>--notification-layout</code> parameter and label Windows group chats
+"unknown" until the user confirms their build's behavior. I chose the second.
+The cost: the report says "unknown" where a competitor would print a number.
+What it bought: a report that has never been wrong so far, which matters more
+when the next column is a message count someone acts on.</p>
+
+<blockquote>The pattern across all five: the honest answer is a feature. The
+"unknown" label, the unattributed bucket, the skipped file with a reason:
+each one exists because a confident guess in that slot would eventually be
+wrong on someone's real data.</blockquote>
+
+<h2>What I would change</h2>
 
 <ul>
-<li><strong>Windows notification fields.</strong> Unread and mute states come
-from fields whose interpretation differs between public implementations. On
-macOS I can determine them; on Windows group chats are labeled "unknown"
-unless the user confirms which layout their build uses. I suspect this is
-knowable with more samples.</li>
-<li><strong>The attribution ceiling.</strong> 63% of video bytes map back to
-a conversation; the rest predates the resource index. There may be a second
-mapping table I haven't found.</li>
-<li><strong>Windows hard-link identity.</strong> The stable Rust API for file
-indexes on Windows isn't there yet, so deduplication statistics are disabled
-on that platform, pending a small FFI layer.</li>
-<li><strong>What WeChat changes next.</strong> Every format here is
-unversioned from the app's perspective. The tool fingerprints the directory
-layout and degrades to read-only statistics when something changes shape,
-but a major update will cost a re-walk.</li>
+<li><strong>Fingerprint the directory layout from day one.</strong> WeChat
+updates changed the message schema twice during development. Layout
+fingerprinting arrived after the second surprise; it should have been in the
+first release.</li>
+<li><strong>Attribute before reporting.</strong> The first storage report
+shipped with a single unattributed "media" bucket. Users read that as "the
+tool does not know", which was true and avoidable.</li>
+<li><strong>Windows file identity.</strong> I skipped NTFS file indexes
+because the stable Rust API does not exist, so dedupe statistics are disabled
+on Windows. The small FFI layer would have been a day of work and one less
+platform difference.</li>
+<li><strong>Test the Windows notification fields against more machines.</strong>
+Two public implementations disagree; more samples would settle it.</li>
 </ul>
 
-<p>All of it is written down in the repository — the <a
+<h2>Takeaways you can port</h2>
+
+<ul>
+<li>State the read-only guarantee as a mechanism, not a promise: copies, not
+originals; fences on paths; a guard before every write-adjacent action.</li>
+<li>Identity fingerprints beat trust. A plan revalidates the world at
+execution time, so time cannot corrupt it silently.</li>
+<li>An unattributed bucket is a feature. "We do not know" is a report; a
+wrong guess is a bug users pay for.</li>
+<li>Undocumented formats need a degrade path. Fingerprint the layout, and
+when it changes, fall back to statistics instead of wrong answers.</li>
+<li>Constraints are the spec. Every decision above is a trade-off under the
+same six constraints; write yours down before picking.</li>
+</ul>
+
+<p>wxkit is MIT, macOS/Windows/Linux, with docs for the <a
 href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">resource
-mapping notes</a>, the <a
+mapping</a>, the <a
 href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">threat
-model</a>, and the <a
-href="https://github.com/liusheng22/wxkit/blob/main/docs/architecture.md">architecture
-and glossary</a> — because a tool that handles this data should show its
-work.</p>
+model</a> and the <a
+href="https://github.com/liusheng22/wxkit/blob/main/docs/architecture.md">architecture</a>.
+The repository is <a href="https://github.com/liusheng22/wxkit">github.com/liusheng22/wxkit</a>.
+If you have solved the attribution problem further than 91.6% by count, or
+you know what the Windows notification field really means, the issues are
+open.</p>
 
 </main>
 
 <footer class="author" data-od-id="author">
   <div class="avatar">LS</div>
   <div><strong>Liu Sheng</strong><br>
-  Builds command-line tools in Rust; maintains wxkit. Believes storage
-  tools should be reversible by default. Find him in the GitHub issues of
-  the link above.</div>
+  Builds command-line tools in Rust in the evenings; maintains wxkit.
+  Believes storage tools should be reversible by default.</div>
 </footer>
 
 <div class="related" data-od-id="related">
