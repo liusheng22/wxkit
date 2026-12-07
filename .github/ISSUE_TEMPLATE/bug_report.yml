@@ -1,0 +1,56 @@
+name: Bug 报告
+description: 报告 wxkit 的问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。**请勿在 issue 中粘贴明文密钥**（wxkit 本身不会输出密钥），
+        也注意脱敏聊天内容与账号信息。
+  - type: input
+    id: version
+    attributes:
+      label: wxkit 版本
+      description: `wxkit --version` 的输出
+      placeholder: "wxkit 0.4.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: wechat-version
+    attributes:
+      label: 微信版本
+      placeholder: "4.1.5"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: 执行的命令
+      description: 完整命令与完整输出（可用 --json；注意脱敏）
+      placeholder: |
+        wxkit clean plan --json
+        <输出>
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 其他信息
+      description: 日志文件（key-sync.log 等）、数据目录结构、首次/复现等
