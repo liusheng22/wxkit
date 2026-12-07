@@ -7,6 +7,22 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+### Added
+
+- `unread --scope all/unmuted/muted/aggregate`：按提醒状态筛选未读会话（未开免打扰/已开免打扰/折叠聚合入口），
+  汇总分别列出各分组计数；`--notification-layout` 可显式指定三端通知字段口径
+  （macOS 本机自动判定；Windows 群聊字段有两种公开解释，默认标为未知，可指定
+  `windows-zero-muted` / `windows-one-muted`；导入数据默认未知）。
+- 正文来源字段 `messages_basis`（本地未读 ID 精确对应 / `recent_preview` 最近消息）。
+- `docs/unread-scopes.md`：未读与免打扰口径、三平台判定依据及参考实现。
+
+### Changed
+
+- README 重构：场景速查表 + 能力清单双表结构；未读口径细节移至 `docs/unread-scopes.md`。
+
+
 ## [0.4.0] - 2026-12-07
 
 ### Added
