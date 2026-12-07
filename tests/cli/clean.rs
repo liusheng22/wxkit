@@ -184,6 +184,8 @@ fn run_is_idempotent_and_gc_force_deletes() -> Result<()> {
     Ok(())
 }
 
+// 硬链接去重语义是本测试核心；Windows 暂无 nlink 信息（identity 降级），整体门控到 unix。
+#[cfg(unix)]
 #[test]
 fn hardlinks_skipped_by_default_and_moved_on_include() -> Result<()> {
     let fx = setup()?;

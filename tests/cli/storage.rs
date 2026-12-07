@@ -58,7 +58,8 @@ fn summary_reports_categories_kinds_and_dedupe() -> Result<()> {
     let output = run(&fx.root, &fx.user, &args(&["storage", "summary"]))?;
     let value = json(output);
     let totals = &value["totals"];
-    assert_eq!(totals["symlinks"], 1);
+    #[cfg(unix)]
+    assert_eq!(totals["symlinks"], 1); // Windows 无 symlink 测试桩，恒为 0
     let by_kind = &value["by_kind"];
     assert_eq!(by_kind["img_orig"]["logical"], 1099); // a.dat(100) + 无法归因的 u.dat(999)
     assert_eq!(by_kind["img_hd"]["logical"], 200);
@@ -73,9 +74,14 @@ fn summary_reports_categories_kinds_and_dedupe() -> Result<()> {
     assert_eq!(by_kind["cache"]["logical"], 320);
     assert_eq!(by_kind["db_message"]["logical"], 512);
     let dedupe = &value["dedupe"];
-    assert_eq!(dedupe["groups"], 1);
-    assert_eq!(dedupe["shared_files"], 1);
-    assert_eq!(dedupe["shared_logical_bytes"], 128);
+    #[cfg(unix)]
+    {
+        assert_eq!(dedupe["groups"], 1);
+        assert_eq!(dedupe["shared_files"], 1);
+        assert_eq!(dedupe["shared_logical_bytes"], 128);
+    }
+    #[cfg(not(unix))]
+    assert_eq!(dedupe["groups"], 0); // Windows 暂无硬链接去重统计
     assert_eq!(value["chat_media_bytes"]["video"], 730); // v1.mp4(700) + 未归因封面 v1_thumb(30)
     assert_eq!(value["chat_media_bytes"]["file"], 400);
     assert_eq!(value["unmatched_attach_dirs"], 1);
