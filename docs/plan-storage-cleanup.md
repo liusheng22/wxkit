@@ -334,6 +334,16 @@ manifest 每行：`{v, action, account, orig_rel_path, quarantine_rel_path, size
    （缺 SDK 头文件/交叉工具链），三平台编译验证依赖仓库既有 3-OS CI；本平台 cfg 代码已人工复核
    （Windows：`\\?\` 长路径、云占位属性、卷前缀同卷判定；Linux：XDG 路径、属主校验）。
 
+### 发布记录（2026-12-07）
+
+- `v0.3.0` 已发布：CI 三平台全绿 → Release 工作流产物（mac arm64/x86_64、linux、windows、SHA256SUMS、安装脚本）
+- 过程中修复四类 CI 差异：clippy 新 lint（本地工具链已升级对齐 1.100）、std 未稳定 API
+  `windows_by_handle`（Windows 去重统计降级，留 FFI TODO）、windows 测试的 unix 语义断言门控
+- **Homebrew 链路补全**：`HOMEBREW_TAP_TOKEN`/`HOMEBREW_TAP_REPO` secrets 此前从未配置（v0.2.0 的
+  `brew tap` 说明实际不可用）；已创建 `liusheng22/homebrew-wxkit` tap 仓库、配置 secrets，
+  Release 重跑确认 formula 自动发布端到端可用（commit cc40ea6）
+- 端到端验证：Release 产物下载 → SHA256 校验 OK → 二进制 `wxkit 0.3.0` 在真实数据上跑通盘点
+
 ### 未尽事项（按优先级）
 
 1. ~~真实 media 库密钥抓取 + join~~ **已完成（同日）**：密钥 4/4 抓取成功，映射逆向确认
