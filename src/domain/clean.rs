@@ -145,7 +145,7 @@ pub fn select(
             continue;
         }
         // 指定会话清理时，多会话共享的内容默认保护（时间窗批量清理不受限）。
-        if content_shared && !selector.chat.is_none() && !selector.include_shared {
+        if content_shared && selector.chat.is_some() && !selector.include_shared {
             shared_skipped += 1;
             shared_skipped_bytes += rec.size;
             skip("shared-content".to_string(), &mut skipped);

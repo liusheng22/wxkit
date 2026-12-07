@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 /// 媒体资源索引：把磁盘文件名（图片/视频 md5、聊天文件名）映射到会话。
 /// 数据来自 `message/message_resource.db`（密钥缺失时 available=false，全部走无归因路径）。
+#[derive(Default)]
 pub struct ResourceIndex {
     available: bool,
     /// 资源 md5(hex32) → 会话列表（按 username 排序；>1 表示内容被多会话共享）。
@@ -24,16 +25,6 @@ impl ResourceIndex {
 
     pub fn chats_by_file(&self, name: &str) -> Option<&[String]> {
         self.file_chats.get(name).map(|v| v.as_slice())
-    }
-}
-
-impl Default for ResourceIndex {
-    fn default() -> Self {
-        Self {
-            available: false,
-            md5_chats: HashMap::new(),
-            file_chats: HashMap::new(),
-        }
     }
 }
 
