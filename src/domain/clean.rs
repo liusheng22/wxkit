@@ -284,8 +284,8 @@ fn win_long(path: &Path) -> PathBuf {
     let text = path.as_os_str().to_string_lossy();
     if text.starts_with(r"\\?\") {
         path.to_path_buf()
-    } else if text.starts_with(r"\\") {
-        PathBuf::from(format!(r"\\?\UNC\{}", &text[2..]))
+    } else if let Some(stripped) = text.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{stripped}"))
     } else {
         PathBuf::from(format!(r"\\?\{text}"))
     }
