@@ -1,0 +1,83 @@
+# Changelog
+
+所有重要变更都会记录在本文件。
+
+格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)（0.x 阶段：新增能力升 minor，修复升 patch）。
+
+## [Unreleased]
+
+## [0.4.0] - 2026-12-07
+
+### Added
+
+- **清理计划（plan 即合同）**：`clean plan --save <名>` 保存候选清单（含每文件的
+  size / mtime_ns / ctime_ns / dev / ino / nlink / 属主指纹）；`clean apply --plan <名>`
+  复核后执行，**变更、消失或漂移的文件自动剔除**；清单不可覆盖、绑定账号目录、防路径注入。
+- **断点续跑**：`clean resume --batch <id>` 续跑被中断的批次，已隔离文件自动识别、不重复移动。
+- **精确回收**：`clean gc --batch <id>`（可重复）预览/回收指定批次；删除时保留清单、
+  遇错中断；`lost-found` 非空时拒绝回收。
+- **真实释放量**：通过系统 API 读取卷可用空间，回收/清理报告给出操作前后的净增量
+  （注明受其他进程影响）。
+- **存储快照差分**：`storage snapshot` / `snapshots` / `diff [--from --to --top]`，
+  按类型和会话对比两次盘点，含归属数据可用性提示（对应"自动巡检"场景）。
+- **按会话定制清理**：`--chat` 可重复指定；`--chat-kind '会话=类型'` 为单个会话选择类型；
+  `--protect 会话` 保护会话（属主或目录归属命中即整文件保护）。
+- **缩略图安全防护**：清理缩略图/视频封面默认要求本地存在原件或高清替代
+  （且不在本批被清理），否则跳过并标注状态；`--allow-unverified-thumbs` 显式放行。
+- **并发防护**：清理执行期间对账号加操作锁（flock），防止多进程同时清理。
+- 批次格式 v2：清单条目记录文件身份（dev/ino/mtime_ns/ctime_ns）与替代文件路径，
+  v1 批次仍可 `verify` / `restore`。
+- `clean plan --details` / `--json` 输出逐文件明细；人类可读输出改为按会话汇总。
+- 扫描与清理的终端进度显示；扫描错误计数（`read_errors`）进入报告。
+
+### Changed
+
+- 执行日志（journal）只在 `--hash` 模式逐文件落盘；位置对账依据 manifest，
+  大批量清理速度显著提升。
+- `changed-since-plan` 从"整批回滚"改为"软跳过该文件并继续"。
+- summary 的 `dedupe.reclaimable_if_deduped` 语义修正：硬链接本已共享物理数据，
+  不再虚报可回收空间（字段更名为 `already_shared_logical_bytes`）。
+- `fatal` 回滚只回滚本次进程移动的文件；续跑场景批次保持 `running` 以便恢复。
+
+### Security
+
+- 微信运行检测在确认之后、移动文件之前再次执行（消除计划与执行之间的窗口）。
+- 批次路径/账号目录/计划名全面增加规范化校验（safe_component / canonicalize 一致性）。
+
+## [0.3.0] - 2026-12-07
+
+### Added
+
+- **存储盘点**：`storage summary / chats / files / plan`——分类学（chat_media/transient/
+  business/db_storage/misc）、图片按 `md5(用户名)` 目录归因、消息库按会话（dbstat）、
+  inode 去重统计、`--media-only` 零密钥模式、布局指纹。
+- **隔离式清理**：`clean plan / run / list / verify / restore / gc / export-files`。
+  安全红线：白名单前缀、微信退出守卫、同卷隔离区、24h 保护窗、硬链接组跳过、
+  `--yes` 强制、大批量二次确认、manifest+journal、两级失败策略（致命回滚/软跳过）。
+- **媒体资源归因**：`--scope media`（message_resource / media_N / fts / hardlink）；
+  通过 `message_resource.db` 把视频与聊天文件归因到会话（详见 `docs/media-mapping.md`）。
+- 多会话共享内容识别（`content_shared`）与保护。
+
+### Fixed
+
+- Windows：避免未稳定 API（`windows_by_handle`），去重统计在 Windows 暂时禁用。
+
+## [0.2.0] - 2026-12-03
+
+### Added
+
+- 未读摘要 `unread`、增量消息 `new-messages`、统计 `stats`。
+- 收藏夹 `favorites list/search/export`。
+- 联系人标签 `contacts labels`、群公告 `contacts announcement`。
+- CI 三平台矩阵、Release 工作流、安装脚本与 Homebrew formula 生成脚本。
+
+## [0.1.0] - 2026-12-02
+
+### Added
+
+- 多账号发现与数据库清单（`accounts`、`keys status/sync`、`db list/schema/decrypt`）。
+- 纯 Rust SQLCipher 4 解密、事务级 WAL 合并。
+- 联系人/会话/消息/群成员查询与导出（`contacts`、`sessions`、`messages`）。
+- 收藏表情地址提取与下载（`emoji urls/export`）。
+- macOS / Windows / Linux 三平台密钥抓取。
