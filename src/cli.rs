@@ -128,6 +128,8 @@ enum Command {
     /// 隔离式清理（默认预览；--execute 移入隔离区，可还原）
     #[command(subcommand)]
     Clean(CleanCmd),
+    /// 启动 MCP 服务器（stdio，供 Claude/Cursor/OpenCode 等 Agent 调用）
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -756,6 +758,21 @@ impl Cli {
     }
 
     pub fn run(&self) -> Result<()> {
+        if matches!(self.command, Command::Mcp) {
+            let mut globals = Vec::new();
+            if let Some(dir) = &self.wechat_data_dir {
+                globals.push("--wechat-data-dir".to_string());
+                globals.push(dir.to_string_lossy().to_string());
+            }
+            if let Some(wxid) = &self.wxid {
+                globals.push("--wxid".to_string());
+                globals.push(wxid.clone());
+            }
+            if self.no_interactive {
+                globals.push("--no-interactive".to_string());
+            }
+            return crate::mcp::run(&globals);
+        }
         if let Command::Articles(
             cmd @ (Articles::Fetch { .. }
             | Articles::ImportHtml { .. }
@@ -832,6 +849,7 @@ impl Cli {
         };
         match &self.command {
             Command::Accounts => unreachable!(),
+            Command::Mcp => unreachable!("MCP 服务器已在 run() 开头处理"),
             Command::Contacts(cmd) => sources.read(contact::DB, |db| {
                 let book = ContactBook::load(db)?;
                 let fields = &[

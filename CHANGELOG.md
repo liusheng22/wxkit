@@ -7,6 +7,15 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-09
+
+### Added
+
+- 新增 `mcp` 子命令：内置 MCP 服务器（stdio JSON-RPC），Claude Desktop、Cursor、OpenCode 等客户端可通过 `wxkit mcp` 直接调用 wxkit 能力，无需任何外部服务。
+- 暴露 15 个工具：账号、会话、未读、跨会话新消息、消息列表/搜索/上下文/导出、联系人列表/搜索/详情、统计、磁盘占用汇总与会话排行、清理预览。
+- 清理类工具只暴露只读预览（`clean_plan`），不接受任何删除或移动操作；工具调用超时可用 `WXKIT_MCP_TIMEOUT_SECS` 调整（默认 900 秒）。
+- crates.io 发布：`cargo install wxkit` 现已可用（0.6.0）。
+
 ## [0.6.0] - 2026-12-09
 
 ### Added

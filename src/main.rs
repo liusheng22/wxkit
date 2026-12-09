@@ -1,6 +1,7 @@
 mod cli;
 mod core;
 mod domain;
+mod mcp;
 mod platform;
 
 use clap::Parser;
