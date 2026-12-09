@@ -4,7 +4,12 @@ version = "0.6.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
-description = "微信多账号数据库离线工具"
+description = "Read and audit WeChat 4.x local databases offline: chats, messages, attachments and articles, with a strict read-only guarantee"
+repository = "https://github.com/liusheng22/wxkit"
+homepage = "https://liusheng22.github.io/wxkit/"
+readme = "README.en.md"
+keywords = ["wechat", "sqlcipher", "sqlite", "cli", "forensics"]
+categories = ["command-line-utilities", "database", "cryptography"]
 
 [dependencies]
 aes = "0.8"
