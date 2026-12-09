@@ -693,3 +693,122 @@ pub fn tools() -> Vec<Value> {
         ),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_list_has_expected_names() {
+        let tools = tools();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(names.len(), 15);
+        for expected in [
+            "accounts",
+            "sessions_list",
+            "unread",
+            "new_messages",
+            "messages_list",
+            "messages_search",
+            "messages_context",
+            "messages_export",
+            "contacts_list",
+            "contacts_search",
+            "contacts_detail",
+            "stats",
+            "storage_summary",
+            "storage_chats",
+            "clean_plan",
+        ] {
+            assert!(names.contains(&expected), "缺少工具 {expected}");
+        }
+    }
+
+    #[test]
+    fn tools_schema_requires_chat_for_messages_list() {
+        let tool = tools()
+            .into_iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("messages_list"))
+            .expect("messages_list");
+        let expected: Vec<Value> = vec![json!("chat")];
+        assert_eq!(
+            tool["inputSchema"]["required"]
+                .as_array()
+                .expect("required"),
+            &expected
+        );
+    }
+
+    #[test]
+    fn build_argv_accounts() {
+        let argv = build_argv("accounts", &json!({}), &[]).unwrap();
+        assert_eq!(argv, vec!["accounts", "--json"]);
+    }
+
+    #[test]
+    fn build_argv_messages_list() {
+        let args = json!({
+            "chat": "wxid_demo",
+            "since": "2026-01-01",
+            "limit": 10,
+            "desc": true,
+            "kinds": ["text", "image"],
+        });
+        let argv = build_argv(
+            "messages_list",
+            &args,
+            &["--wxid", "wxid_a"].map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "--wxid",
+                "wxid_a",
+                "messages",
+                "list",
+                "--chat",
+                "wxid_demo",
+                "--since",
+                "2026-01-01",
+                "--limit",
+                "10",
+                "--desc",
+                "--type",
+                "text",
+                "--type",
+                "image",
+                "--json",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_argv_clean_plan_is_read_only() {
+        let args = json!({ "kinds": ["cache"], "details": true });
+        let argv = build_argv("clean_plan", &args, &[]).unwrap();
+        let joined = argv.join(" ");
+        assert!(joined.contains("clean plan"));
+        assert!(!joined.contains("--execute"));
+        assert!(!joined.contains("run"));
+    }
+
+    #[test]
+    fn build_argv_rejects_unknown_tool() {
+        assert!(build_argv("rm_rf", &json!({}), &[]).is_err());
+    }
+
+    #[test]
+    fn validate_arguments_checks_required_and_unknown() {
+        let schema = json!({
+            "properties": { "chat": {} },
+            "required": ["chat"],
+        });
+        assert!(validate_arguments(&schema, &json!({ "chat": "a" })).is_ok());
+        assert!(validate_arguments(&schema, &json!({})).is_err());
+        assert!(validate_arguments(&schema, &json!({ "chat": "a", "evil": 1 })).is_err());
+    }
+}
