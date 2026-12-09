@@ -7,9 +7,10 @@ use crate::{
         sqlcipher::KeyMode,
     },
     domain::{
-        self, clean, clean_plan,
+        self, article_archive, article_saved, article_workflow, articles, clean, clean_plan,
         contact::{self, ContactBook},
-        emoji, favorite, message, session, stats, storage, storage_snapshot, Databases,
+        emoji, favorite, message, message_attachment, session, stats, storage, storage_snapshot,
+        Databases,
     },
     platform,
 };
@@ -106,12 +107,18 @@ enum Command {
         since: Option<String>,
         #[arg(long, allow_hyphen_values = true)]
         until: Option<String>,
+        /// 无偏移日期或时间使用的固定时区偏移，默认 UTC
+        #[arg(long, visible_alias = "timezone", allow_hyphen_values = true)]
+        tz: Option<String>,
         #[arg(long, default_value_t = 10)]
         top: usize,
     },
     /// 查询、搜索或导出微信收藏夹
     #[command(subcommand)]
     Favorites(Favorites),
+    /// 查询本地公众号推送并归档、搜索文章正文
+    #[command(subcommand)]
+    Articles(Articles),
     /// 提取表情地址或下载图片
     #[command(subcommand)]
     Emoji(Emoji),
@@ -317,6 +324,9 @@ enum CleanCmd {
         ext: Vec<String>,
         #[arg(long)]
         out: PathBuf,
+        /// 查看归属证据和可复制范围
+        #[arg(long)]
+        preview: bool,
         #[arg(long, default_value_t = 10_000)]
         limit: usize,
     },
@@ -346,6 +356,10 @@ enum Contacts {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// 查看指定联系人的资料
+    Detail {
+        query: String,
+    },
     Members {
         #[arg(long)]
         chat: String,
@@ -370,6 +384,9 @@ struct MessageRange {
     since: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
     until: Option<String>,
+    /// 无偏移日期或时间使用的固定时区偏移，默认 UTC
+    #[arg(long, visible_alias = "timezone", allow_hyphen_values = true)]
+    tz: Option<String>,
     #[arg(long)]
     raw: bool,
 }
@@ -411,6 +428,122 @@ enum Favorites {
     },
 }
 
+#[derive(Args)]
+struct ArticleFilter {
+    /// 公众号名称或微信内部账号 ID
+    #[arg(long)]
+    account: Option<String>,
+    /// 搜索文章标题、摘要或链接
+    #[arg(long)]
+    keyword: Option<String>,
+    /// 收到推送的起始时间（UTC 日期或含时区的 RFC 3339）
+    #[arg(long, allow_hyphen_values = true)]
+    since: Option<String>,
+    /// 收到推送的结束时间（UTC 日期或含时区的 RFC 3339）
+    #[arg(long, allow_hyphen_values = true)]
+    until: Option<String>,
+    /// 最大文章条数
+    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+    limit: u32,
+    /// 跳过多少条结果
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+}
+
+#[derive(Args)]
+struct ArticleLimits {
+    /// 单篇 HTML 的最大解码体积，单位 MiB
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=32))]
+    max_html_mib: u32,
+    /// 单篇单次处理的图片数量上限
+    #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=256))]
+    max_images: u32,
+    /// 单张图片的最大体积，单位 MiB
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=20))]
+    max_image_mib: u32,
+    /// 单篇单次处理的图片总量上限，单位 MiB
+    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..=96))]
+    max_total_image_mib: u32,
+}
+
+impl ArticleLimits {
+    fn limits(&self) -> Result<article_workflow::Limits> {
+        const MIB: usize = 1024 * 1024;
+        article_workflow::Limits::new(
+            self.max_html_mib as usize * MIB,
+            self.max_images as usize,
+            self.max_image_mib as usize * MIB,
+            self.max_total_image_mib as usize * MIB,
+        )
+    }
+}
+
+#[derive(Subcommand)]
+enum Articles {
+    /// 按收到推送的时间倒序列出文章
+    List(ArticleFilter),
+    /// 将文章摘要和原文链接导出为文件
+    Export {
+        #[command(flatten)]
+        filter: ArticleFilter,
+        #[arg(long, value_parser = ["md", "jsonl"])]
+        format: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 检查本地推送分片的可读状态和覆盖范围
+    Status,
+    /// 汇总本机收到过推送的公众号
+    Accounts(ArticleFilter),
+    /// 分页读取尚未由此命令返回的推送
+    New {
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        limit: u32,
+        /// 预览结果，不更新已查询记录
+        #[arg(long)]
+        peek: bool,
+    },
+    /// 联网归档用户指定的公众号文章
+    Fetch {
+        #[arg(long, required_unless_present = "urls_file")]
+        url: Vec<String>,
+        /// UTF-8 文本，每行一条 URL
+        #[arg(long)]
+        urls_file: Option<PathBuf>,
+        /// 只归档正文与元数据
+        #[arg(long)]
+        no_images: bool,
+        #[command(flatten)]
+        limits: ArticleLimits,
+    },
+    /// 离线导入浏览器保存的公众号文章 HTML 和本地图片
+    ImportHtml {
+        /// 浏览器保存的 UTF-8 HTML 文件
+        #[arg(long)]
+        file: PathBuf,
+        /// 原始微信公众号文章链接
+        #[arg(long)]
+        url: String,
+        #[command(flatten)]
+        limits: ArticleLimits,
+    },
+    /// 离线搜索已归档的正文和标题
+    Search {
+        keyword: String,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        limit: u32,
+    },
+    /// 将已归档文章和本地媒体复制为可搬移目录
+    ExportArchive {
+        #[arg(long, required = true)]
+        id: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// 查看归档正文、媒体和元数据的占用
+    Usage,
+}
+
 #[derive(Subcommand)]
 enum Messages {
     List {
@@ -424,20 +557,60 @@ enum Messages {
         offset: usize,
         #[arg(long)]
         desc: bool,
+        /// 消息类型，可重复指定
+        #[arg(long = "type", value_enum)]
+        kinds: Vec<message::Kind>,
     },
     Search {
-        keyword: String,
+        /// 要查找的字面关键词。指定消息类型或发言人时可省略。
+        #[arg(required_unless_present_any = ["kinds", "sender"])]
+        keyword: Option<String>,
+        /// 限定会话，可重复指定
         #[arg(long)]
-        chat: Option<String>,
+        chat: Vec<String>,
+        /// 发言人名称或微信 ID，可重复指定，@me 表示当前账号
+        #[arg(long)]
+        sender: Vec<String>,
         #[command(flatten)]
         range: MessageRange,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// 消息类型，可重复指定
+        #[arg(long = "type", value_enum)]
+        kinds: Vec<message::Kind>,
+        /// 上一页 JSON 的 next_cursor
+        #[arg(long, conflicts_with = "offset")]
+        cursor: Option<String>,
+        /// 首次查询跳过的命中数
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// 查看指定消息及前后文
+    Context {
+        #[command(flatten)]
+        target: MessageTarget,
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=100))]
+        before: u32,
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=100))]
+        after: u32,
+        #[arg(long)]
+        raw: bool,
+    },
+    /// 定位指定消息的本地附件
+    Attachments {
+        #[command(flatten)]
+        target: MessageTarget,
+        /// 从本次附件结果选定要复制的相对路径
+        #[arg(long, requires = "out")]
+        file: Option<PathBuf>,
+        /// 要写入的完整目标文件路径
+        #[arg(long, requires = "file")]
+        out: Option<PathBuf>,
     },
     Export {
         #[arg(long)]
         chat: String,
-        #[arg(long, value_parser=["md","jsonl"])]
+        #[arg(long, value_parser=["md","jsonl","txt"])]
         format: String,
         #[arg(long)]
         out: PathBuf,
@@ -446,6 +619,42 @@ enum Messages {
         #[arg(long)]
         limit: Option<usize>,
     },
+}
+
+#[derive(Args)]
+#[group(skip)]
+struct MessageIds {
+    #[arg(
+        long,
+        required_unless_present = "local_id",
+        conflicts_with = "local_id",
+        allow_negative_numbers = true
+    )]
+    server_id: Option<i64>,
+    #[arg(
+        long,
+        required_unless_present = "server_id",
+        allow_negative_numbers = true
+    )]
+    local_id: Option<i64>,
+}
+
+#[derive(Args)]
+struct MessageTarget {
+    #[arg(long)]
+    chat: String,
+    #[command(flatten)]
+    ids: MessageIds,
+}
+
+impl MessageIds {
+    fn id(&self) -> Result<message::MessageId> {
+        match (self.server_id, self.local_id) {
+            (Some(id), None) => Ok(message::MessageId::Server(id)),
+            (None, Some(id)) => Ok(message::MessageId::Local(id)),
+            _ => bail!("请指定一个消息 ID"),
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -490,17 +699,20 @@ struct Filter {
 enum Keys {
     /// 离线校验首页 HMAC
     Status(Filter),
-    /// 增量抓取或从已有 TSV 文件导入密钥
+    /// 增量同步数据库密钥
     Sync {
         #[command(flatten)]
         filter: Filter,
-        /// 可选离线输入文件，每行包含相对路径、模式和十六进制密钥（制表符分隔）；不传时自动抓取
+        /// 从 TSV 导入密钥，每行包含相对路径、模式和十六进制密钥
         #[arg(long)]
         from: Option<PathBuf>,
-        /// 重新抓取/导入已有有效密钥的库
+        /// 仅复用同账号在本机已验证的密钥，逐库校验，不启动或扫描微信
+        #[arg(long, conflicts_with = "from")]
+        reuse_local: bool,
+        /// 重新同步已有有效密钥的库
         #[arg(long)]
         force: bool,
-        /// 抓取或导入超时时间（秒）
+        /// 同步超时时间（秒）
         #[arg(long, default_value_t = 180)]
         timeout: u64,
     },
@@ -544,6 +756,16 @@ impl Cli {
     }
 
     pub fn run(&self) -> Result<()> {
+        if let Command::Articles(
+            cmd @ (Articles::Fetch { .. }
+            | Articles::ImportHtml { .. }
+            | Articles::Search { .. }
+            | Articles::ExportArchive { .. }
+            | Articles::Usage),
+        ) = &self.command
+        {
+            return self.article_archive(cmd);
+        }
         if let Command::Emoji(Emoji::Export(options)) = &self.command {
             if let Some(path) = &options.urls_file {
                 let root = match &self.wechat_data_dir {
@@ -657,6 +879,9 @@ impl Cli {
                     Contacts::Search { query, limit } => {
                         self.print_rows(&book.search(query, *limit), fields)
                     }
+                    Contacts::Detail { query } => {
+                        self.print_object(&contact::detail(db, &book, query)?)
+                    }
                     Contacts::Members { chat } => {
                         let room = book.resolve_chat(chat)?.context("未找到群聊")?;
                         self.print_rows(&book.group_members(&room.username)?, fields)
@@ -694,7 +919,7 @@ impl Cli {
                     ],
                 )
             }
-            Command::Messages(cmd) => self.messages(&sources, cmd),
+            Command::Messages(cmd) => self.messages(account, &sources, cmd),
             Command::Unread {
                 limit,
                 messages_per_chat,
@@ -740,9 +965,14 @@ impl Cli {
                 chat,
                 since,
                 until,
+                tz,
                 top,
             } => {
-                let (since, until) = message::time_range(since.as_deref(), until.as_deref())?;
+                let (since, until) = message::time_range_in_offset(
+                    since.as_deref(),
+                    until.as_deref(),
+                    tz.as_deref(),
+                )?;
                 self.print_object(&stats::query(
                     &sources,
                     &contact_book_or_empty(&sources),
@@ -753,6 +983,7 @@ impl Cli {
                 )?)
             }
             Command::Favorites(cmd) => self.favorites(&sources, cmd),
+            Command::Articles(cmd) => self.articles(&sources, &data, cmd),
             Command::Storage(cmd) => self.storage_cmd(account, &sources, &data, cmd),
             Command::Clean(cmd) => self.clean_cmd(&root, account, &sources, &data, cmd),
             Command::Emoji(Emoji::Urls { out, print }) => {
@@ -819,6 +1050,7 @@ impl Cli {
             Command::Keys(Keys::Sync {
                 filter,
                 from,
+                reuse_local,
                 force,
                 timeout,
             }) => {
@@ -843,6 +1075,15 @@ impl Cli {
                             account,
                             &mut pending,
                             input,
+                            Duration::from_secs(*timeout),
+                        )?;
+                        captured = before - pending.len();
+                    } else if *reuse_local {
+                        let before = pending.len();
+                        reuse_local_keys(
+                            &sources,
+                            &data,
+                            &mut pending,
                             Duration::from_secs(*timeout),
                         )?;
                         captured = before - pending.len();
@@ -926,28 +1167,134 @@ impl Cli {
         }
     }
 
-    fn messages(&self, dbs: &Databases<'_>, cmd: &Messages) -> Result<()> {
-        let (chat, range, limit, offset, desc, keyword) = match cmd {
+    fn messages(&self, account: &Account, dbs: &Databases<'_>, cmd: &Messages) -> Result<()> {
+        let book = contact_book_or_empty(dbs);
+        let (chat, range, limit, offset, desc, kinds) = match cmd {
             Messages::List {
                 chat,
                 range,
                 limit,
                 offset,
                 desc,
-            } => (Some(chat), range, (*limit).min(500), *offset, *desc, None),
+                kinds,
+            } => (
+                chat,
+                range,
+                (*limit).min(500),
+                *offset,
+                *desc,
+                kinds.as_slice(),
+            ),
             Messages::Search {
                 keyword,
                 chat,
+                sender,
                 range,
                 limit,
-            } => (
-                chat.as_ref(),
-                range,
-                (*limit).min(500),
-                0,
-                true,
-                Some(keyword.to_lowercase()),
-            ),
+                kinds,
+                cursor,
+                offset,
+            } => {
+                let (since, until) = message::time_range_in_offset(
+                    range.since.as_deref(),
+                    range.until.as_deref(),
+                    range.tz.as_deref(),
+                )?;
+                let chats = chat
+                    .iter()
+                    .map(|name| resolve_chat_username(&book, name))
+                    .collect::<Result<Vec<_>>>()?;
+                let senders = sender
+                    .iter()
+                    .map(|name| {
+                        if name == "@me" {
+                            Ok(name.clone())
+                        } else {
+                            resolve_chat_username(&book, name)
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let result = message::query_page(
+                    dbs,
+                    &book,
+                    &message::Query {
+                        server_ids: None,
+                        chat: None,
+                        since,
+                        until,
+                        limit: (*limit).min(500),
+                        offset: *offset,
+                        desc: true,
+                        raw: range.raw,
+                        keyword: keyword.as_deref().map(str::to_lowercase),
+                    },
+                    &message::PageOptions {
+                        chats: &chats,
+                        senders: &senders,
+                        kinds,
+                        cursor: cursor.as_deref(),
+                    },
+                )?;
+                if self.json {
+                    return self.print_object(&result);
+                }
+                if let Some(cursor) = &result.next_cursor {
+                    eprintln!("下一页 --cursor {cursor}");
+                }
+                return self.print_message_rows(&result.messages, range.raw);
+            }
+            Messages::Context {
+                target,
+                before,
+                after,
+                raw,
+            } => {
+                let chat = resolve_chat_username(&book, &target.chat)?;
+                let result = message::context(
+                    dbs,
+                    &book,
+                    &chat,
+                    target.ids.id()?,
+                    *before as usize,
+                    *after as usize,
+                    *raw,
+                )?;
+                return self.print_object(&result);
+            }
+            Messages::Attachments { target, file, out } => {
+                let chat = resolve_chat_username(&book, &target.chat)?;
+                let result = message::context(dbs, &book, &chat, target.ids.id()?, 0, 0, false)?;
+                let account_root = account.storage.parent().context("账号目录无效")?;
+                let attachment = result
+                    .anchor
+                    .as_ref()
+                    .map(|anchor| {
+                        message_attachment::locate(
+                            dbs,
+                            account_root,
+                            message_attachment::Target {
+                                chat_username: &anchor.chat_username,
+                                local_id: anchor.local_id,
+                                server_id: anchor.server_id,
+                                create_time: anchor.create_time,
+                                msg_type: anchor.msg_type,
+                            },
+                        )
+                    })
+                    .transpose()?;
+                let mut output = json!({
+                    "message": result.anchor,
+                    "attachment": attachment,
+                    "skipped_shards": result.skipped_shards,
+                });
+                if let (Some(file), Some(out)) = (file, out) {
+                    let report = attachment.as_ref().context("未找到指定消息")?;
+                    let copied =
+                        message_attachment::export_file(dbs.root, account_root, report, file, out)?;
+                    output["export"] = serde_json::to_value(copied)?;
+                }
+                return self.print_object(&output);
+            }
             Messages::Export {
                 chat,
                 range,
@@ -957,37 +1304,50 @@ impl Cli {
             } => {
                 outside_source(dbs.root, out)?;
                 (
-                    Some(chat),
+                    chat,
                     range,
                     limit.unwrap_or(usize::MAX),
                     0,
                     false,
-                    None,
+                    &[] as &[message::Kind],
                 )
             }
         };
-        let (since, until) = message::time_range(range.since.as_deref(), range.until.as_deref())?;
-        let book = contact_book_or_empty(dbs);
-        let username = chat
-            .map(|s| -> Result<&str> {
-                Ok(book.resolve_chat(s)?.map_or(s.as_str(), |c| &c.username))
-            })
-            .transpose()?;
-        let results = message::query(
-            dbs,
-            &book,
-            &message::Query {
-                server_ids: None,
-                chat: username,
-                since,
-                until,
-                limit,
-                offset,
-                desc,
-                raw: range.raw,
-                keyword,
-            },
+        let (since, until) = message::time_range_in_offset(
+            range.since.as_deref(),
+            range.until.as_deref(),
+            range.tz.as_deref(),
         )?;
+        let book = contact_book_or_empty(dbs);
+        let username = resolve_chat_username(&book, chat)?;
+        let query = message::Query {
+            server_ids: None,
+            chat: Some(&username),
+            since,
+            until,
+            limit,
+            offset,
+            desc,
+            raw: range.raw,
+            keyword: None,
+        };
+        if !kinds.is_empty() {
+            let result = message::query_page(
+                dbs,
+                &book,
+                &query,
+                &message::PageOptions {
+                    kinds,
+                    ..Default::default()
+                },
+            )?;
+            return if self.json {
+                self.print_object(&result)
+            } else {
+                self.print_message_rows(&result.messages, range.raw)
+            };
+        }
+        let results = message::query(dbs, &book, &query)?;
         if let Messages::Export {
             chat, out, format, ..
         } = cmd
@@ -1000,21 +1360,27 @@ impl Cli {
             writeln!(output)?;
             Ok(())
         } else {
-            let mut fields = vec![
-                "create_time",
-                "chat_username",
-                "chat_name",
-                "sender_username",
-                "sender_name",
-                "is_self",
-                "msg_type",
-                "content",
-            ];
-            if range.raw {
-                fields.push("raw");
-            }
-            self.print_rows(&results.messages, &fields)
+            self.print_message_rows(&results.messages, range.raw)
         }
+    }
+
+    fn print_message_rows(&self, messages: &[message::Message], raw: bool) -> Result<()> {
+        let mut fields = vec![
+            "create_time",
+            "chat_username",
+            "chat_name",
+            "server_id",
+            "local_id",
+            "sender_username",
+            "sender_name",
+            "is_self",
+            "msg_type",
+            "content",
+        ];
+        if raw {
+            fields.push("raw");
+        }
+        self.print_rows(messages, &fields)
     }
 
     fn favorites(&self, dbs: &Databases<'_>, cmd: &Favorites) -> Result<()> {
@@ -1042,9 +1408,10 @@ impl Cli {
                 )
             }
         };
-        let (since, until) = message::time_range(
+        let (since, until) = message::time_range_in_offset(
             filter.and_then(|f| f.range.since.as_deref()),
             filter.and_then(|f| f.range.until.as_deref()),
+            filter.and_then(|f| f.range.tz.as_deref()),
         )?;
         let q = favorite::Query {
             kind: filter.map_or("all", |f| f.kind.as_str()),
@@ -1083,6 +1450,110 @@ impl Cli {
                 fields.push("raw_xml");
             }
             self.print(&rows, &fields)
+        }
+    }
+
+    fn articles(&self, dbs: &Databases<'_>, data: &Path, cmd: &Articles) -> Result<()> {
+        let book = contact_book_or_empty(dbs);
+        let filter = match cmd {
+            Articles::List(filter) | Articles::Accounts(filter) => filter,
+            Articles::Export { filter, out, .. } => {
+                outside_source(dbs.root, out)?;
+                filter
+            }
+            Articles::Status => return self.print_object(&articles::diagnose(dbs, &book)),
+            Articles::New { limit, peek } => {
+                let result = articles::new_articles(dbs, &book, data, *limit as usize, *peek)?;
+                self.print_object(&result)?;
+                io::stdout().lock().flush()?;
+                return result.acknowledge();
+            }
+            _ => unreachable!("独立归档命令在查找微信账号之前处理"),
+        };
+        let (since, until) = message::time_range(filter.since.as_deref(), filter.until.as_deref())?;
+        let query = articles::Filter {
+            account: filter.account.as_deref(),
+            keyword: filter.keyword.as_deref(),
+            since,
+            until,
+            limit: filter.limit as usize,
+            offset: filter.offset,
+        };
+        if matches!(cmd, Articles::Accounts(_)) {
+            return self.print_object(&articles::account_summary(dbs, &book, &query)?);
+        }
+        let result = articles::list(dbs, &book, &query)?;
+        if let Articles::Export { out, format, .. } = cmd {
+            articles::export(dbs.root, out, format, &result.articles)?;
+            return self.print_object(&json!({
+                "out": out, "count": result.articles.len(),
+                "shards_read": result.shards_read, "skipped_shards": result.skipped_shards,
+                "coverage": result.coverage
+            }));
+        }
+        if self.json {
+            self.print_object(&json!({
+                "count": result.articles.len(), "articles": result.articles,
+                "shards_read": result.shards_read, "skipped_shards": result.skipped_shards,
+                "coverage": result.coverage
+            }))
+        } else {
+            self.print_rows(
+                &result.articles,
+                &[
+                    "account",
+                    "title",
+                    "received_at",
+                    "published_at",
+                    "url",
+                    "digest",
+                ],
+            )
+        }
+    }
+
+    fn article_archive(&self, cmd: &Articles) -> Result<()> {
+        let home = home()?;
+        let source = self
+            .wechat_data_dir
+            .clone()
+            .or_else(|| platform::default_data_root(&home).ok());
+        let (data, _) = platform::storage(&home);
+        let store = article_archive::Store::open(source.as_deref(), &data)?;
+        match cmd {
+            Articles::Fetch {
+                url,
+                urls_file,
+                no_images,
+                limits,
+            } => {
+                let urls = article_workflow::inputs(url, urls_file.as_deref())?;
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let report = rt.block_on(article_workflow::fetch(
+                    &store,
+                    &urls,
+                    !no_images,
+                    limits.limits()?,
+                ))?;
+                self.print_object(&report)?;
+                ensure!(report.failed == 0, "部分文章归档失败");
+                Ok(())
+            }
+            Articles::Search { keyword, limit } => {
+                let rows = store.search(keyword, *limit as usize)?;
+                self.print_object(&json!({"count": rows.len(), "articles": rows}))
+            }
+            Articles::ImportHtml { file, url, limits } => {
+                self.print_object(&article_saved::import(&store, file, url, limits.limits()?)?)
+            }
+            Articles::ExportArchive { id, out } => {
+                let rows = store.export_many(id, out)?;
+                self.print_object(&json!({"out": out, "count": rows.len(), "articles": rows}))
+            }
+            Articles::Usage => self.print_object(&store.usage()?),
+            _ => unreachable!("只读推送命令按微信账号处理"),
         }
     }
 
@@ -1593,10 +2064,14 @@ impl Cli {
                 ext,
                 out,
                 limit,
+                preview,
             } => {
                 let (since, until) = message::time_range(since.as_deref(), until.as_deref())?;
                 let book = contact_book_or_empty(sources);
                 let chat = resolve_username(&book, chat)?;
+                let resource = chat
+                    .as_ref()
+                    .and_then(|_| self.build_resource_index(false, sources));
                 let result = clean::export_files(
                     root,
                     &account_dir,
@@ -1608,6 +2083,8 @@ impl Cli {
                     ext,
                     out,
                     *limit,
+                    resource.as_ref(),
+                    *preview,
                 )?;
                 self.print_object(&result)
             }
@@ -1730,6 +2207,38 @@ impl Cli {
     }
 }
 
+fn reuse_local_keys(
+    sources: &Databases<'_>,
+    data: &Path,
+    pending: &mut BTreeMap<&str, &Db>,
+    timeout: Duration,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut candidates = BTreeMap::new();
+    for db in sources.dbs {
+        if let Some(key) = sources.store.keys.get(&db.rel_path) {
+            ensure!(start.elapsed() < timeout, "本地密钥复用超时");
+            if inspect_db_key_status(db, sources.store).is_ok_and(|status| status == Status::Valid)
+            {
+                candidates.insert(key.bytes()?, key.mode);
+            }
+        }
+    }
+    for db in pending.values().copied().collect::<Vec<_>>() {
+        for (key, mode) in &candidates {
+            ensure!(
+                start.elapsed() < timeout,
+                "本地密钥复用超时，已验证记录已保存"
+            );
+            if merge_verified_keys(sources.root, data, sources.wxid, db, key, *mode)? {
+                pending.remove(db.rel_path.as_str());
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn import_keys(
     source: &Path,
     base: &Path,
@@ -1846,13 +2355,15 @@ fn parse_days(input: &str) -> Result<u64> {
 
 /// 会话参数 → username（优先完整账号，其次备注/昵称/别名）。
 fn resolve_username(book: &ContactBook, chat: &Option<String>) -> Result<Option<String>> {
-    Ok(match chat {
-        Some(query) => Some(
-            book.resolve_chat(query)?
-                .map_or_else(|| query.clone(), |contact| contact.username.clone()),
-        ),
-        None => None,
-    })
+    chat.as_deref()
+        .map(|query| resolve_chat_username(book, query))
+        .transpose()
+}
+
+fn resolve_chat_username(book: &ContactBook, query: &str) -> Result<String> {
+    Ok(book
+        .resolve_chat(query)?
+        .map_or_else(|| query.to_owned(), |contact| contact.username.clone()))
 }
 
 fn known_chat(book: &ContactBook, query: &str) -> Result<String> {

@@ -228,6 +228,15 @@ fn account_scan_and_scope() -> Result<()> {
         accounts::select(&dbs, Scope::Emoji, None)?[0].category,
         "emoticon"
     );
+    let articles: Vec<_> = accounts::select(&dbs, Scope::Articles, None)?
+        .into_iter()
+        .map(|db| db.rel_path.as_str())
+        .collect();
+    assert_eq!(articles, ["contact/contact.db", "message/biz_message_1.db"]);
+    assert!(!accounts::is_article_shard(
+        "message/nested/biz_message_1.db"
+    ));
+    assert!(!accounts::is_article_shard("message/biz_message_fts.db"));
     assert_eq!(dbs[0].wal_size_bytes, Some(100));
     assert!(dbs[0].is_plaintext);
     let extra = accounts::select(&dbs, Scope::Chat, Some("nested/sub/extra.db"))?[0];

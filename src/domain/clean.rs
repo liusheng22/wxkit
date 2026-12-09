@@ -1730,12 +1730,19 @@ fn gc_payload(batch_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn sanitize(name: &str) -> String {
-    name.chars()
+    let sanitized: String = name
+        .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
             _ => c,
         })
-        .collect()
+        .collect();
+    if safe_component(&sanitized) {
+        sanitized
+    } else {
+        "未归因".to_owned()
+    }
 }
 
 fn date_segment(rel: &str) -> &str {
@@ -1763,77 +1770,235 @@ pub fn export_files(
     exts: &[String],
     out_root: &Path,
     limit: usize,
+    resource: Option<&ResourceIndex>,
+    preview: bool,
 ) -> Result<Value> {
     let resolved_out = outside_source(root, out_root)?;
-    let walked = storage::walk(account_root)?;
-    let map = storage::md5_map(book);
-    let mut copied = 0u64;
-    let mut copied_bytes = 0u64;
-    let mut skipped = 0u64;
-    fs::create_dir_all(&resolved_out)?;
+    let account_root = account_root.canonicalize()?;
+    let walked = storage::walk(&account_root)?;
+    let mut map = storage::md5_map(book);
+    if let Some(chat) = chat {
+        map.entry(format!("{:x}", md5::compute(chat.as_bytes())))
+            .or_insert_with(|| chat.to_owned());
+    }
+    let mut files = Vec::new();
+    let mut names = HashMap::new();
     for rec in &walked.recs {
-        let Some(class) = rec.class.as_ref() else {
+        let Some(class) = &rec.class else {
             continue;
         };
         if !matches!(class.kind, "file" | "rec_file") {
             continue;
         }
-        if rec.size < min_size
-            || since.is_some_and(|s| rec.mtime < s)
-            || until.is_some_and(|u| rec.mtime > u)
-        {
-            continue;
+        let name = rec.rel.rsplit('/').next().unwrap_or_default();
+        if resource.is_some() && class.kind == "file" {
+            *names.entry(name).or_insert(0usize) += 1;
         }
-        if !exts.is_empty()
-            && !exts
-                .iter()
-                .any(|e| e.eq_ignore_ascii_case(&storage::ext_of(&rec.rel)))
+        if rec.size >= min_size
+            && since.is_none_or(|start| rec.mtime >= start)
+            && until.is_none_or(|end| rec.mtime <= end)
+            && (exts.is_empty()
+                || exts
+                    .iter()
+                    .any(|ext| ext.eq_ignore_ascii_case(&storage::ext_of(&rec.rel))))
         {
-            continue;
+            files.push((rec, class, name));
         }
+    }
+    files.sort_unstable_by(|(a, _, _), (b, _, _)| a.rel.cmp(&b.rel));
+    let mut attribution = BTreeMap::from([
+        ("verified_path", 0u64),
+        ("filename_index_candidate", 0),
+        ("ambiguous", 0),
+        ("unknown", 0),
+        ("other_chat", 0),
+    ]);
+    let mut entries = Vec::new();
+    let mut entry_limit_reached = false;
+    let mut reserved = HashSet::new();
+    let mut planned = 0u64;
+    let mut planned_bytes = 0u64;
+    let mut omitted_by_limit = 0u64;
+    let mut copied = 0u64;
+    let mut copied_bytes = 0u64;
+    let mut copy_failed = 0u64;
+    let mut excluded = 0u64;
+    for (rec, class, file_name) in files {
         let chat_username = class
             .chat_md5
             .as_ref()
-            .and_then(|md5| map.get(md5).cloned());
-        if let Some(chat) = chat {
-            if chat_username.as_deref() != Some(chat) {
-                skipped += 1;
-                continue;
+            .and_then(|hash| map.get(hash).map(String::as_str));
+        let owners = if class.kind == "file" {
+            storage::owners(class, &rec.rel, &map, resource)
+        } else {
+            Vec::new()
+        };
+        let evidence = if let Some(owner) = chat_username {
+            if chat.is_none_or(|requested| requested == owner) {
+                "verified_path"
+            } else {
+                "other_chat"
             }
+        } else if owners.is_empty() {
+            "unknown"
+        } else if chat.is_some_and(|requested| !owners.iter().any(|owner| owner == requested)) {
+            "other_chat"
+        } else if owners.len() > 1 || names.get(file_name).is_some_and(|&count| count > 1) {
+            "ambiguous"
+        } else {
+            "filename_index_candidate"
+        };
+        *attribution.entry(evidence).or_default() += 1;
+        let eligible = chat.is_none() || evidence == "verified_path";
+        if !eligible {
+            excluded += 1;
+            if matches!(evidence, "filename_index_candidate" | "ambiguous") {
+                if entries.len() < limit {
+                    entries.push(json!({
+                        "source": rec.rel, "size_bytes": rec.size, "attribution": evidence,
+                        "candidate_chats": owners, "destination": null, "status": "review_required",
+                    }));
+                } else {
+                    entry_limit_reached = true;
+                }
+            }
+            continue;
         }
-        if copied >= limit as u64 {
-            break;
+        if planned >= limit as u64 {
+            omitted_by_limit += 1;
+            continue;
         }
-        let chat_dir = chat_username
-            .as_deref()
-            .map(|u| book.name(u).to_string())
-            .unwrap_or_else(|| "未归因".to_string());
-        let chat_dir = sanitize(&chat_dir);
+        planned += 1;
+        planned_bytes += rec.size;
+        let chat_dir = sanitize(chat_username.map_or("未归因", |owner| book.name(owner)));
         let date = date_segment(&rec.rel);
-        let file_name = rec.rel.rsplit('/').next().unwrap_or_default().to_string();
         let relative = Path::new(&chat_dir).join(date);
-        ensure_real_dirs(&resolved_out, &relative)?;
         let dest_dir = resolved_out.join(&relative);
-        let mut dest = dest_dir.join(&file_name);
-        let mut counter = 1u32;
-        while dest.try_exists().unwrap_or(false) {
-            let (stem, ext) = match file_name.rsplit_once('.') {
-                Some((stem, ext)) => (stem.to_string(), format!(".{ext}")),
-                None => (file_name.clone(), String::new()),
-            };
-            dest = dest_dir.join(format!("{stem} ({counter}){ext}"));
-            counter += 1;
-        }
-        let origin = account_root.join(&rec.rel);
-        match fs::copy(win_long(&origin), win_long(&dest)) {
-            Ok(bytes) => {
-                copied += 1;
-                copied_bytes += bytes;
+        let mut destination = None;
+        let mut error = None;
+        let prepare = || -> Result<_> {
+            ensure!(safe_component(file_name), "文件名不是普通路径组件");
+            ensure!(
+                outside_source(root, &dest_dir)? == dest_dir,
+                "归档子目录包含符号链接"
+            );
+            let path = export_destination(&dest_dir, file_name, &reserved)?;
+            if preview {
+                return Ok((path, 0));
             }
-            Err(_) => skipped += 1,
+            fs::create_dir_all(&resolved_out)?;
+            ensure_real_dirs(&resolved_out, &relative)?;
+            copy_archive_file(&account_root, rec, &dest_dir, file_name, path, &reserved)
+        };
+        let status = match prepare() {
+            Ok((path, bytes)) => {
+                reserved.insert(path.clone());
+                destination = Some(path);
+                if preview {
+                    "planned"
+                } else {
+                    copied += 1;
+                    copied_bytes += bytes;
+                    "copied"
+                }
+            }
+            Err(err) => {
+                copy_failed += 1;
+                error = Some(err.to_string());
+                "failed"
+            }
+        };
+        if entries.len() < limit {
+            entries.push(json!({
+                "source": rec.rel, "size_bytes": rec.size, "attribution": evidence,
+                "chat_username": chat_username, "destination": destination,
+                "status": status, "error": error,
+            }));
+        } else {
+            entry_limit_reached = true;
         }
     }
     Ok(json!({
-        "out": resolved_out, "copied": copied, "copied_bytes": copied_bytes, "skipped": skipped,
+        "out": resolved_out,
+        "preview": preview,
+        "collision_policy": "numeric_suffix",
+        "resource_index_available": resource.is_some_and(ResourceIndex::available),
+        "attribution": attribution,
+        "planned": planned,
+        "planned_bytes": planned_bytes,
+        "omitted_by_limit": omitted_by_limit,
+        "entries": entries,
+        "entries_truncated": entry_limit_reached || omitted_by_limit > 0,
+        "copied": copied,
+        "copied_bytes": copied_bytes,
+        "copy_failed": copy_failed,
+        "skipped": excluded + copy_failed,
+        "read_errors": walked.read_errors,
     }))
+}
+
+fn export_destination(
+    directory: &Path,
+    name: &str,
+    reserved: &HashSet<PathBuf>,
+) -> Result<PathBuf> {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    for counter in 0..10_000 {
+        let filename = if counter == 0 {
+            name.to_owned()
+        } else {
+            format!("{stem} ({counter}){ext}")
+        };
+        let path = directory.join(filename);
+        if !reserved.contains(&path) {
+            match fs::symlink_metadata(win_long(&path)) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+                Err(err) => return Err(err.into()),
+                Ok(_) => {}
+            }
+        }
+    }
+    bail!("没有可用的归档文件名")
+}
+
+fn copy_archive_file(
+    account_root: &Path,
+    rec: &Rec,
+    directory: &Path,
+    name: &str,
+    mut destination: PathBuf,
+    reserved: &HashSet<PathBuf>,
+) -> Result<(PathBuf, u64)> {
+    let source = account_root.join(&rec.rel);
+    ensure!(
+        source.canonicalize()? == source && source.symlink_metadata()?.is_file(),
+        "源文件路径已变化"
+    );
+    let mut origin = File::open(win_long(&source))?;
+    let current = storage::record(rec.rel.clone(), &origin.metadata()?);
+    ensure!(
+        (current.dev, current.ino, current.size, current.mtime_ns)
+            == (rec.dev, rec.ino, rec.size, rec.mtime_ns),
+        "源文件在扫描后已变化"
+    );
+    let mut staged = tempfile::NamedTempFile::new_in(win_long(directory))?;
+    let bytes = std::io::copy(&mut origin, staged.as_file_mut())?;
+    let after = storage::record(rec.rel.clone(), &origin.metadata()?);
+    ensure!(
+        bytes == rec.size && after.size == rec.size && after.mtime_ns == rec.mtime_ns,
+        "源文件在复制时已变化"
+    );
+    loop {
+        match staged.persist_noclobber(win_long(&destination)) {
+            Ok(_) => return Ok((destination, bytes)),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = err.file;
+                destination = export_destination(directory, name, reserved)?;
+            }
+            Err(err) => return Err(err.error.into()),
+        }
+    }
 }

@@ -19,10 +19,13 @@ src/
 ├─ domain/              # 业务层
 │  ├─ contact.rs        # 通讯录（含 protobuf 解析标签/成员）
 │  ├─ message.rs        # 消息分片读取（Msg_<md5> 表）、WCDB 文本解码（zstd）
+│  ├─ message_attachment.rs # 按消息定位附件、复核身份和复制本地文件
 │  ├─ session.rs        # 会话/未读/增量
 │  ├─ stats.rs          # 统计与排行
 │  ├─ favorite.rs       # 收藏夹
 │  ├─ emoji.rs          # 表情地址与下载
+│  ├─ articles.rs       # 本机公众号推送查询、分片覆盖和增量回执
+│  ├─ article_archive.rs # 归档修订、搜索、补图和导出
 │  ├─ storage.rs        # 磁盘盘点：walk/classify/归因/去重/汇总
 │  ├─ resource.rs       # 资源索引：message_resource.db → md5/文件名 → 会话
 │  ├─ storage_snapshot.rs # 盘点快照的保存/列举/差分
@@ -45,6 +48,8 @@ src/
 
 - 源库零写入；快照按 `size+mtime(+wal)` 指纹增量重建，重建时三重校验（期间变化则重试）。
 - 明文快照与密钥均保存在 wxkit 自身数据/缓存目录（0600/0700）。
+
+消息搜索的游标绑定账号、筛选条件、上页边界和分片可用情况。分页时筛选先于限额，跨分片的服务器消息副本参与去重。分片可用情况改变后需从第一页查询。缺少联系人映射的会话可用查询返回的表标识定位消息。
 
 ### 清理（隔离式）
 
@@ -85,6 +90,12 @@ walk+classify+归因 --> select(选择器/守卫) --> [plan --save] --> apply复
 
 `info`（统计与归因可用性）+ `by_kind` + 每会话 `kinds`。
 `diff` 输出总量/类型/会话的变化，并提示两次盘点归因可用性差异。
+
+### 文章归档（`<data>/articles/<id>/`）
+
+`current` 指向当前修订。修订目录保存 `metadata.json`、`article.md`、`article.html`、供本机查询的 `search.txt`，以及已保存的 `images/`。新修订准备完毕后才替换 `current`。
+
+部分归档的修订还保存 `retry-body.json`，记录经过清理的图文结构。补图使用归档中的缺图地址，保留原正文和已存媒体。图片全部齐备的修订省去该文件。搬移导出包含正文、元数据和图片。
 
 ## 术语表
 

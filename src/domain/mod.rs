@@ -1,9 +1,17 @@
+pub mod article_archive;
+mod article_fetch;
+mod article_page;
+pub mod article_saved;
+pub mod article_workflow;
+mod article_xml;
+pub mod articles;
 pub mod clean;
 pub mod clean_plan;
 pub mod contact;
 pub mod emoji;
 pub mod favorite;
 pub mod message;
+pub mod message_attachment;
 pub mod resource;
 pub mod session;
 pub mod stats;

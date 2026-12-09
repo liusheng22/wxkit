@@ -99,7 +99,7 @@ fn pb_varint(buf: &[u8], mut i: usize) -> Option<(u64, usize)> {
 }
 
 /// MessageResourceInfo.packed_info = {2:{1:"<md5hex>"}}。
-fn md5_from_info_packed(packed: &[u8]) -> Option<String> {
+pub(super) fn md5_from_info_packed(packed: &[u8]) -> Option<String> {
     for (field, value) in pb_fields(packed)? {
         if field == 2 {
             let bytes = match value {
@@ -123,7 +123,7 @@ fn md5_from_info_packed(packed: &[u8]) -> Option<String> {
 }
 
 /// MessageResourceDetail.packed_info = {1:{1:"文件名", 2:"显示名"}}。
-fn name_from_detail_packed(packed: &[u8]) -> Option<String> {
+pub(super) fn name_from_detail_packed(packed: &[u8]) -> Option<String> {
     for (field, value) in pb_fields(packed)? {
         if field == 1 {
             let bytes = match value {

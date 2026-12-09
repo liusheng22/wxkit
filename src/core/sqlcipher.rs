@@ -11,6 +11,8 @@ use std::{fs::File, io::Read, path::Path};
 pub const PAGE_SIZE: usize = 4096;
 const IV_OFFSET: usize = PAGE_SIZE - 80;
 const MAC_OFFSET: usize = PAGE_SIZE - 64;
+// SQLite designates the page at file offset 1 GiB for filesystem locks.
+const LOCK_BYTE_PAGE: usize = 0x4000_0000 / PAGE_SIZE + 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +66,20 @@ impl PageCipher {
         output[IV_OFFSET..].fill(0);
         Ok(output)
     }
+
+    fn append_database_page(
+        &self,
+        output: &mut Vec<u8>,
+        image: &[u8],
+        page_no: usize,
+    ) -> Result<()> {
+        if page_no == LOCK_BYTE_PAGE && image.iter().all(|&byte| byte == 0) {
+            output.extend_from_slice(image);
+        } else {
+            output.extend(self.decrypt_page_image(image, u32::try_from(page_no)?)?);
+        }
+        Ok(())
+    }
 }
 
 pub fn read_page(path: &Path) -> Result<[u8; PAGE_SIZE]> {
@@ -115,7 +131,7 @@ pub fn decrypt_db_bytes(
         let cipher = PageCipher::new(key, source[..16].try_into().unwrap(), mode);
         let mut db = Vec::with_capacity(source.len());
         for (index, image) in source.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
-            db.extend(cipher.decrypt_page_image(image, u32::try_from(index + 1)?)?);
+            cipher.append_database_page(&mut db, image, index + 1)?;
         }
         wal::replay(&mut db, log, PAGE_SIZE, |n, image| {
             cipher.decrypt_page_image(image, n)
@@ -126,4 +142,28 @@ pub fn decrypt_db_bytes(
     // 独立快照已包含 WAL 提交；令只读 SQLite 连接无需创建 -wal/-shm。
     output[18..20].copy_from_slice(&[1, 1]);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_only_the_empty_sqlite_lock_byte_page() -> Result<()> {
+        let cipher = PageCipher::new(&[1; 32], &[2; 16], KeyMode::Raw);
+        let mut image = [0; PAGE_SIZE];
+        let mut output = Vec::new();
+
+        assert!(cipher
+            .append_database_page(&mut output, &image, LOCK_BYTE_PAGE - 1)
+            .is_err());
+        cipher.append_database_page(&mut output, &image, LOCK_BYTE_PAGE)?;
+        assert_eq!(output, image);
+
+        image[0] = 1;
+        assert!(cipher
+            .append_database_page(&mut output, &image, LOCK_BYTE_PAGE)
+            .is_err());
+        Ok(())
+    }
 }

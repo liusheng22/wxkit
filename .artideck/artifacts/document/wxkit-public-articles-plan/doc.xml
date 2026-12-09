@@ -1,0 +1,142 @@
+<doc>
+  <h1 id="zHav_wSY">wxkit 公众号文章功能规划</h1>
+  <p id="XX-cn4cK">公众号能力继续做成 wxkit 的一组命令。交付主线是<b>读本机推送 → 按需保存文章正文 → 本地搜索和导出</b>。完整交付时，用户可以从一条微信推送找到原文，显式归档，之后断网打开归档文件。</p>
+  <p id="04wI8u0o"><b>范围决定。</b> 本地增量属于推送查询，用来回答「上次查询后，这台电脑又收到什么」。全文搜索只查已归档的正文。联网订阅、自动抓取和桌面阅读器移出交付路线，等有独立需求再评估。日常阅读使用 Markdown、HTML 和现有阅读工具。</p>
+  <h2 id="uhrB7Vhi">1. 已有能力与首个验收门槛</h2>
+  <table id="l72WIOSa">
+    <tr>
+      <th>
+        <p>项目</p>
+      </th>
+      <th>
+        <p>已核实的状态</p>
+      </th>
+      <th>
+        <p>验收缺口</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>本地推送</p>
+      </td>
+      <td>
+        <p>工作区已实现 <code>articles list</code> 和 <code>articles export</code>，支持按公众号、关键词和收取时间筛选、多图文拆分、跨分片去重和摘要导出。</p>
+      </td>
+      <td>
+        <p>合成库已验证，尚缺真实推送样本的字段对账。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>本机分片</p>
+      </td>
+      <td>
+        <p>查到 5 个 <code>biz_message_*.db</code>，上次检查时都缺少 wxkit 可用的密钥。</p>
+      </td>
+      <td>
+        <p>使用已有的有效密钥或合法的脱敏快照，核对可读分片、最早和最新收取时间、样本文章条目。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>公众号列表</p>
+      </td>
+      <td>
+        <p>联系人和会话记录可以提供本机见过的公众号，推送库可提供每个号收到过的文章。</p>
+      </td>
+      <td>
+        <p>列表按本机可见记录统计。当前关注、取关和完整发布史需要其他已验证的数据依据。</p>
+      </td>
+    </tr>
+  </table>
+  <h2 id="BPoCYQRE">2. 用户工作流与数据来源</h2>
+  <ol id="s8rlZi83">
+    <li id="3y9xV29n"><b>查收到的推送。</b> 按微信账号、公众号或收取时间查标题、摘要和链接。需要导出清单时，使用现有 <code>articles export</code>。</li>
+    <li id="_6YI0152"><b>选文章归档。</b> 传入一条原文 URL 或明确选中的链接清单。显式发起联网下载后，保存正文、元数据和正文图片。视频单独选择，链接失效或媒体不可获取时记录原因。</li>
+    <li id="T2fUtaKt"><b>断网检索和阅读。</b> 在归档正文里查关键词，打开本地 Markdown 或 HTML，或把选中的正文和本地媒体导出到指定目录。</li>
+  </ol>
+  <p id="iHYOGw6q">本地推送能回答「本机收到了什么」。手动传入的链接能归档未出现在本机推送里的文章。归档联网抓取的是所选文章页及所选媒体，与微信本机数据库的查询分开执行。</p>
+  <h2 id="4PFNZR6l">3. 架构与数据契约</h2>
+  <mermaid id="iUO4k51u">flowchart LR
+  A[&quot;微信本地推送库&quot;] --&gt; B[&quot;推送查询与清单导出&quot;]
+  B --&gt; C[&quot;用户选中的文章链接&quot;]
+  D[&quot;用户传入的链接&quot;] --&gt; C
+  C --&gt; E[&quot;显式联网归档&quot;]
+  E --&gt; F[&quot;本地正文与媒体&quot;]
+  F --&gt; G[&quot;离线检索、打开与导出&quot;]</mermaid>
+  <ul id="ffJD8DM9">
+    <li id="l6OhOUJ9"><b>两类记录。</b> 推送记录保存公众号、标题、摘要、链接和收取时间。归档记录保存正文、抓取时间、媒体结果和原文链接。文章建立稳定标识来合并重复归档，同时保留不同推送的来源和收取时间。</li>
+    <li id="BqBQpTHF"><b>时间语义。</b> <code>received_at</code> 表示电脑收到推送的时间，<code>published_at</code> 仅在来源能确认时填充，<code>fetched_at</code> 表示归档抓取时间。沿用现有推送命令按收取时间筛选的语义。</li>
+    <li id="x0vE4sDl"><b>文件与索引。</b> 归档以用户可直接打开的 Markdown、HTML 和元数据为准。媒体走相对路径。先用可重建的本地索引支持搜索和分页，是否需要 SQLite 全文索引由实测规模和性能决定。</li>
+    <li id="xflHShNX"><b>来源状态。</b> 推送查询报告可读分片、跳过分片和扫描覆盖。归档逐篇报告已保存、部分媒体缺失、原文不可访问或需重试。目录写入先落临时位置，完整保存后再入库。</li>
+  </ul>
+  <h2 id="Xf6Whss0">4. 分期与验收</h2>
+  <table id="C6WsWpIP">
+    <tr>
+      <th>
+        <p>阶段</p>
+      </th>
+      <th>
+        <p>交付范围</p>
+      </th>
+      <th>
+        <p>通过条件</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>P0 · 验证本地推送读取</p>
+      </td>
+      <td>
+        <p>保持现有查询和导出，补齐按公众号汇总、覆盖诊断及稳定的输出字段。以真实快照完成对账。</p>
+      </td>
+      <td>
+        <p>合成库覆盖多图文、跨分片重复、缺钥、部分读取和空结果。真实样本核对标题、链接、来源公众号及收取时间。源库只读，缺少真实数据时标明实读仍待验收。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>P1 · 按链接归档正文</p>
+      </td>
+      <td>
+        <p>支持单链接和链接清单。保存 Markdown、净化后的 HTML、正文图片和元数据。首版保留视频原文入口，验证可离线保存的样本后再提供按需保存。PDF 以本地文档导出为后续选项。</p>
+      </td>
+      <td>
+        <p>验证图文、纯文本、纯图片、链接失效、重复下载和媒体部分失败。断网能读已归档的正文、显示已保存的图片；重跑和失败重试保持文库状态一致。</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>P2 · 增量查询和归档检索</p>
+      </td>
+      <td>
+        <p>提供「自上次查询后收到的推送」、对已保存正文的本地查找、按条件导出或打包归档。支持查看正文与媒体的占用。</p>
+      </td>
+      <td>
+        <p>同一时间戳的推送不会被漏掉。分片读取失败后能单独复查，游标只随成功处理的分片前进。归档搜索不联网，导出移到其他目录后相对媒体路径仍有效。</p>
+      </td>
+    </tr>
+  </table>
+  <p id="mNgObbnC">现有命令继续可用。</p>
+  <codeblock id="LQlMML9K" lang="text">wxkit articles list --account 公众号名称 --since 2026-12-01T00:00:00+08:00 --json
+wxkit articles export --format md --out articles.md</codeblock>
+  <p id="N6DN7d6v">后续命令保持同一 CLI 入口。归档、全文检索和归档包导出需要分别指定操作。原有摘要导出继续保留既有字段，增量查询和归档命令在数据契约经验证后再固定参数。</p>
+  <h2 id="bxsUS6Bx">5. 只读边界、存储和多端验证</h2>
+  <ul id="PH66BilI">
+    <li id="n8_e9lVu"><b>微信只读。</b> 数据来源是已有授权的本地文件或快照，沿用 wxkit 路径围栏。执行过程全程无需打开、查看或自动化操作微信客户端。</li>
+    <li id="PxX22r5B"><b>显式联网。</b> 只在用户提交归档任务时访问所选原文和媒体。限制重定向与下载大小，净化外部 HTML。归档打开时默认引用本地资源。链接需要额外访问权限时，分别报告原文和媒体的结果。</li>
+    <li id="TMq9Cv1T"><b>占用可控。</b> 正文和媒体分开计量。图片下载可配置，视频默认仅保留入口，独立记录可保存状态。删除归档媒体前列出范围，执行后报告磁盘可用空间变化。</li>
+    <li id="oaDWAGgl"><b>跨平台走同一条 CLI 路线。</b> macOS、Windows、Linux 复用查询、归档和索引逻辑。构建与合成测试按平台运行，真实分片兼容按客户端版本和样本单独记录。需要外部 PDF 渲染时再明确依赖。</li>
+  </ul>
+  <h2 id="fudgQPU0">6. 起步顺序与独立扩展</h2>
+  <p id="bR7EXJkB">第一步是用真实分片验收 P0。P1 的正文解析可以用公开文章和本地测试页面并行验证。增量查询依赖 P0 的推送字段和分片覆盖结果，全文检索依赖 P1 的正文归档。最终按「从推送找到一篇文章，归档后断网能打开、搜到并导出」验收整条流程。</p>
+  <p id="Z6GZZOkp">联网订阅属于独立扩展。它要解决远端登录和数据覆盖，以及两次检查之间漏掉发布的问题。桌面阅读器也作为独立前端评估，可消费 CLI 的结构化结果和归档文件。两者各自立项，主线验收依赖上表三步。标签、日报、常驻调度随实际使用场景再定。</p>
+  <h2 id="EoLdrvLb">参考依据</h2>
+  <ul id="FJYTOd0a">
+    <li id="uYz7NXdt"><a href="https://github.com/monkeychen/wx-kit/blob/b6a32ee5ed56a89c7c5c4fd25dab966619930982/src/core/download-article.ts#L47-L149">monkeychen/wx-kit 正文下载实现</a></li>
+    <li id="4WHTwkfY"><a href="https://github.com/monkeychen/wx-kit/blob/b6a32ee5ed56a89c7c5c4fd25dab966619930982/agent/wx-kit-skill/SKILL.md#L69-L94">monkeychen/wx-kit 订阅与历史覆盖说明</a></li>
+    <li id="amxHHiN8"><a href="https://github.com/jackwener/wx-cli-again/blob/077a54cbfe679bda963cd038d8440422907fc797/src/daemon/query.rs#L4975-L5023">wx-cli-again 本地推送读取与字段输出</a></li>
+    <li id="TyCSqR6t">wxkit 当前本地实现见 <code>README.md</code>、<code>src/domain/articles.rs</code>、<code>src/domain/article_xml.rs</code> 与 <code>tests/cli/articles.rs</code>。</li>
+  </ul>
+</doc>
+

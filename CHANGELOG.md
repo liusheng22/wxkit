@@ -7,6 +7,26 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
+### Added
+
+- `articles` 支持查询本机公众号推送、按链接归档正文、导入已保存的网页、搜索和导出归档，以及查看归档占用。正文与图片限额可按次调整。
+- `messages search` 支持多会话、发言人、消息类型和游标续页。指定类型或发言人时可省略关键词。消息列表、搜索与导出、收藏列表与导出、聊天统计支持用 `--tz` 解释没有偏移的时间。
+- `messages context` 可按消息 ID 查看前后文，`messages attachments` 可定位附件并复制明确选中的文件。`clean export-files --preview` 可查看归属证据和预计复制范围。
+- `contacts detail` 可按联系人 ID 或名称查询详情，聊天导出支持 `txt`。`keys sync --reuse-local` 可离线校验并复用同账号已有密钥。
+
+### Changed
+
+- `messages search --json` 保留 `messages` 和 `skipped_shards`，增加 `has_more` 和 `next_cursor`。终端的消息列表和搜索结果显示 `server_id` 和 `local_id`。
+- 附件定位仅能核对文件名与大小时，状态为 `candidate`。`clean export-files` 保留 `out`、`copied`、`copied_bytes` 和 `skipped`，增加预览、文件归属、复制计划和报错明细。
+
+### Fixed
+
+- 缺少联系人映射时，可用搜索返回的会话标识打开原消息上下文。
+- 含 SQLite 保留锁页的大型加密数据库可正常生成明文快照。
+- 新版创建的部分文章归档可以直接重试缺图地址。旧归档缺少补图信息时，首次重试仍需重新读取原文。
+
 ## [0.5.0] - 2026-12-07
 
 ### Added

@@ -1,6 +1,6 @@
 use super::has_table;
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, types::ValueRef, Connection};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -99,6 +99,63 @@ mod tests {
         assert!(!error.contains("wxid_10"));
         Ok(())
     }
+
+    #[test]
+    fn detail_prefers_username_and_exact_alias_and_reads_profile_fields() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE contact(username, local_type, remark, nick_name, alias,
+                remark_quan_pin, remark_pin_yin_initial, pin_yin_initial, quan_pin,
+                description, big_head_url, small_head_url, extra_buffer);
+             INSERT INTO contact VALUES
+                ('wxid_friend',1,'好友备注','小李','Alice',NULL,NULL,NULL,NULL,
+                 '备注描述','https://example.invalid/large',NULL,x'2206e4bda0e5a5bd'),
+                ('wxid_other',1,'Alice','Alice','Another',NULL,NULL,NULL,NULL,
+                 NULL,NULL,NULL,NULL),
+                ('Alice',1,NULL,'用户名优先','Else',NULL,NULL,NULL,NULL,
+                 NULL,NULL,NULL,NULL);",
+        )?;
+        let book = ContactBook::load(&db)?;
+        assert_eq!(detail(&db, &book, "Alice")?.contact.username, "Alice");
+        let profile = detail(&db, &book, "  ALICE  ")?;
+        assert_eq!(profile.contact.username, "wxid_friend");
+        assert_eq!(profile.contact.kind, "person");
+        assert_eq!(profile.signature.as_deref(), Some("你好"));
+        assert_eq!(profile.description.as_deref(), Some("备注描述"));
+        assert_eq!(
+            profile.big_head_url.as_deref(),
+            Some("https://example.invalid/large")
+        );
+        assert!(profile.small_head_url.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn detail_keeps_older_schemas_and_reports_ambiguity() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE contact(username, local_type, remark, nick_name, alias,
+                remark_quan_pin, remark_pin_yin_initial, pin_yin_initial, quan_pin);
+             INSERT INTO contact VALUES
+                ('wxid_1',1,NULL,'同名','Shared',NULL,NULL,NULL,NULL),
+                ('wxid_2',1,NULL,'同名','shared',NULL,NULL,NULL,NULL),
+                ('wxid_3',1,NULL,'可搜索',NULL,'FindMe',NULL,NULL,NULL);",
+        )?;
+        let book = ContactBook::load(&db)?;
+        let profile = detail(&db, &book, "find")?;
+        assert_eq!(profile.contact.username, "wxid_3");
+        assert!(profile.description.is_none());
+        assert!(profile.signature.is_none());
+        assert!(profile.big_head_url.is_none());
+        assert!(profile.small_head_url.is_none());
+        for query in ["Shared", "同名"] {
+            let error = detail(&db, &book, query).err().unwrap().to_string();
+            assert!(error.contains("wxid_1"));
+            assert!(error.contains("wxid_2"));
+        }
+        assert!(detail(&db, &book, "未知").is_err());
+        Ok(())
+    }
 }
 
 impl Contact {
@@ -165,8 +222,8 @@ fn varint(input: &mut &[u8]) -> Option<u64> {
     None
 }
 
-fn label_ids(mut input: &[u8]) -> Option<Vec<i64>> {
-    let mut ids = Vec::new();
+fn top_level_bytes(mut input: &[u8], wanted: u64) -> Option<Vec<&[u8]>> {
+    let mut fields = Vec::new();
     let mut groups = Vec::new();
     while !input.is_empty() {
         let key = varint(&mut input)?;
@@ -183,16 +240,8 @@ fn label_ids(mut input: &[u8]) -> Option<Vec<i64>> {
                 let len = usize::try_from(varint(&mut input)?).ok()?;
                 let (value, rest) = input.split_at_checked(len)?;
                 input = rest;
-                if field == 30 && groups.is_empty() {
-                    for id in std::str::from_utf8(value)
-                        .ok()?
-                        .split(',')
-                        .filter_map(|s| s.trim().parse().ok())
-                    {
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                    }
+                if field == wanted && groups.is_empty() {
+                    fields.push(value);
                 }
             }
             3 => groups.push(field),
@@ -201,7 +250,23 @@ fn label_ids(mut input: &[u8]) -> Option<Vec<i64>> {
             _ => return None,
         }
     }
-    groups.is_empty().then_some(ids)
+    groups.is_empty().then_some(fields)
+}
+
+fn label_ids(input: &[u8]) -> Option<Vec<i64>> {
+    let mut ids = Vec::new();
+    for value in top_level_bytes(input, 30)? {
+        for id in std::str::from_utf8(value)
+            .ok()?
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+        {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    Some(ids)
 }
 
 impl ContactBook {
@@ -396,18 +461,25 @@ impl ContactBook {
         if candidates.is_empty() {
             candidates = self.search(query, 10);
         }
-        match candidates.as_slice() {
-            [] => Ok(None),
-            [c] => Ok(Some(c)),
-            _ => bail!(
-                "匹配多个会话，请指定 username：{}",
-                candidates
-                    .iter()
-                    .map(|c| format!("{} ({})", c.display_name, c.username))
-                    .collect::<Vec<_>>()
-                    .join("、")
-            ),
+        one_match(&candidates)
+    }
+
+    fn resolve_detail(&self, query: &str) -> Result<&Contact> {
+        let query = query.trim();
+        ensure!(!query.is_empty(), "联系人名称为空");
+        if let Some(contact) = self.get(query) {
+            return Ok(contact);
         }
+        let aliases: Vec<_> = self
+            .contacts
+            .values()
+            .filter(|contact| contact.alias.eq_ignore_ascii_case(query))
+            .take(10)
+            .collect();
+        if let Some(contact) = one_match(&aliases)? {
+            return Ok(contact);
+        }
+        self.resolve_chat(query)?.context("未找到联系人")
     }
 
     pub fn group_members(&self, room: &str) -> Result<Vec<Contact>> {
@@ -424,6 +496,101 @@ impl ContactBook {
             })
             .collect())
     }
+}
+
+fn one_match<'a>(candidates: &[&'a Contact]) -> Result<Option<&'a Contact>> {
+    match candidates {
+        [] => Ok(None),
+        [contact] => Ok(Some(contact)),
+        _ => bail!(
+            "匹配多个会话，请指定 username：{}",
+            candidates
+                .iter()
+                .map(|contact| format!("{} ({})", contact.display_name, contact.username))
+                .collect::<Vec<_>>()
+                .join("、")
+        ),
+    }
+}
+
+#[derive(Serialize)]
+pub struct ContactDetail<'a> {
+    #[serde(flatten)]
+    pub contact: &'a Contact,
+    pub signature: Option<String>,
+    pub description: Option<String>,
+    pub big_head_url: Option<String>,
+    pub small_head_url: Option<String>,
+}
+
+fn nonempty_text(bytes: &[u8]) -> Option<String> {
+    let value = std::str::from_utf8(bytes).ok()?.trim();
+    (!value.is_empty() && !value.contains('\0')).then(|| value.to_owned())
+}
+
+pub fn detail<'a>(
+    db: &Connection,
+    book: &'a ContactBook,
+    query: &str,
+) -> Result<ContactDetail<'a>> {
+    let contact = book.resolve_detail(query)?;
+    let mut result = ContactDetail {
+        contact,
+        signature: None,
+        description: None,
+        big_head_url: None,
+        small_head_url: None,
+    };
+    for table in ["contact", "stranger"] {
+        if !has_table(db, table)? {
+            continue;
+        }
+        let mut statement = db.prepare("SELECT lower(name) FROM pragma_table_info(?1)")?;
+        let columns = statement
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let column = |name: &'static str| {
+            if columns.iter().any(|column| column == name) {
+                name
+            } else {
+                "NULL"
+            }
+        };
+        let sql = format!(
+            "SELECT {}, {}, {}, {} FROM {table} WHERE username=?1 ORDER BY rowid LIMIT 1",
+            column("description"),
+            column("big_head_url"),
+            column("small_head_url"),
+            column("extra_buffer")
+        );
+        let fields = db
+            .query_row(&sql, [&contact.username], |row| {
+                let text = |index| -> rusqlite::Result<Option<String>> {
+                    Ok(match row.get_ref(index)? {
+                        ValueRef::Text(value) => nonempty_text(value),
+                        _ => None,
+                    })
+                };
+                // WeFlow 的联系人解析将额外信息中的顶层字段 4 用于个性签名。
+                let signature = match row.get_ref(3)? {
+                    ValueRef::Blob(value) => top_level_bytes(value, 4)
+                        .into_iter()
+                        .flatten()
+                        .find_map(nonempty_text),
+                    _ => None,
+                };
+                Ok((text(0)?, text(1)?, text(2)?, signature))
+            })
+            .optional()?;
+        if let Some((description, big_head_url, small_head_url, signature)) = fields {
+            result.description = description;
+            result.big_head_url = big_head_url;
+            result.small_head_url = small_head_url;
+            result.signature = signature;
+            break;
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Serialize)]

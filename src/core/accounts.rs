@@ -41,6 +41,8 @@ pub enum Scope {
     Chat,
     Emoji,
     Favorite,
+    /// 公众号推送分片和联系人库
+    Articles,
     /// 媒体映射库：message_resource / media_N / hardlink / message_fts
     Media,
 }
@@ -51,6 +53,7 @@ impl Scope {
             Self::All => true,
             Self::Emoji => rel == "emoticon/emoticon.db",
             Self::Favorite => rel == "favorite/favorite.db",
+            Self::Articles => rel == "contact/contact.db" || is_article_shard(rel),
             Self::Chat => {
                 matches!(rel, "contact/contact.db" | "session/session.db")
                     || rel
@@ -71,6 +74,12 @@ impl Scope {
             }
         }
     }
+}
+
+pub fn is_article_shard(rel: &str) -> bool {
+    rel.strip_prefix("message/biz_message_")
+        .and_then(|name| name.strip_suffix(".db"))
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[derive(Serialize)]

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "lineage": "0@14408916976826536927",
+  "baseline": {},
+  "batches": [
+    {
+      "through": {
+        "14408916976826536927": 5343
+      },
+      "by": {
+        "name": "Codex",
+        "model": "gpt-6.2-sol"
+      }
+    }
+  ],
+  "createdBy": {
+    "name": "Codex",
+    "model": "gpt-6.2-sol"
+  }
+}

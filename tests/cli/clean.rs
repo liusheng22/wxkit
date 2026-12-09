@@ -288,6 +288,127 @@ fn export_files_copies_but_never_deletes() -> Result<()> {
 }
 
 #[test]
+fn export_files_preview_reports_weak_attribution_without_copying_it() -> Result<()> {
+    use super::fixture::{ACCOUNT, GROUP, USER, USER_NAME};
+
+    let fx = Fixture::new()?;
+    fx.contact_db()?;
+    let entry = |message_id, chat, name: &str| ResourceEntry {
+        message_id,
+        chat,
+        md5: None,
+        dtype: 4,
+        size: 10,
+        create_time: 0,
+        status: 1,
+        file_name: Some(name.to_owned()),
+    };
+    fx.resource_db(&[
+        entry(1, USER, "candidate.pdf"),
+        entry(2, USER, "shared.pdf"),
+        entry(3, GROUP, "shared.pdf"),
+        entry(4, GROUP, "other.pdf"),
+    ])?;
+    let rec_file = format!(
+        "msg/attach/{}/2024-02/Rec/forward/F/verified.pdf",
+        fx.md5hex(USER)
+    );
+    let verified = fx.file(&rec_file, 12)?;
+    let names = ["candidate.pdf", "shared.pdf", "other.pdf", "unknown.pdf"];
+    for name in names {
+        fx.file(&format!("msg/file/2024-02/{name}"), 10)?;
+    }
+    let data_dir = if cfg!(target_os = "macos") {
+        fx.user.join("Library/Application Support/wxkit")
+    } else if cfg!(windows) {
+        fx.user.join("local/wxkit")
+    } else {
+        fx.user.join("data/wxkit")
+    };
+    let key_store = data_dir.join("accounts").join(ACCOUNT).join("keys.json");
+    fs::create_dir_all(key_store.parent().unwrap())?;
+    fs::write(
+        &key_store,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1, "wxid": ACCOUNT, "updated_at": 1, "keys": {},
+        }))?,
+    )?;
+    let guarded = [
+        fx.account().join("db_storage/contact/contact.db"),
+        fx.account().join("db_storage/message/message_resource.db"),
+        fx.file("Backup/fixture", 8)?,
+        fx.file("config/fixture", 9)?,
+        key_store,
+    ]
+    .map(|path| fs::read(&path).map(|bytes| (path, bytes)));
+    let out = fx.tmp.path().join("archive");
+    let out_str = out.to_str().unwrap();
+    let preview = json(run_clean(
+        &fx,
+        &[
+            "clean",
+            "export-files",
+            "--chat",
+            USER,
+            "--out",
+            out_str,
+            "--preview",
+        ],
+    )?);
+    assert_eq!(preview["preview"], true);
+    assert_eq!(preview["planned"], 1);
+    assert_eq!(preview["copied"], 0);
+    assert_eq!(preview["resource_index_available"], true);
+    for key in [
+        "verified_path",
+        "filename_index_candidate",
+        "ambiguous",
+        "unknown",
+        "other_chat",
+    ] {
+        assert_eq!(preview["attribution"][key], 1, "{key}");
+    }
+    let entries = preview["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["source"], rec_file);
+    assert_eq!(entries[0]["status"], "planned");
+    assert_eq!(entries[1]["status"], "review_required");
+    assert_eq!(entries[2]["status"], "review_required");
+    assert!(!out.exists());
+
+    let first_destination = out.join(USER_NAME).join("2024-02").join("verified.pdf");
+    fs::create_dir_all(first_destination.parent().unwrap())?;
+    fs::write(&first_destination, b"untouched")?;
+    let exported = json(run_clean(
+        &fx,
+        &["clean", "export-files", "--chat", USER, "--out", out_str],
+    )?);
+    assert_eq!(exported["copied"], 1);
+    assert_eq!(exported["copied_bytes"], 12);
+    assert_eq!(fs::read(&first_destination)?, b"untouched");
+    assert_eq!(
+        fs::read(first_destination.with_file_name("verified (1).pdf"))?,
+        fs::read(&verified)?
+    );
+    assert!(!out.join("未归因").exists());
+
+    let all = json(run_clean(
+        &fx,
+        &["clean", "export-files", "--out", out_str],
+    )?);
+    assert_eq!(all["copied"], 5);
+    for name in names {
+        assert!(out.join("未归因").join("2024-02").join(name).is_file());
+        assert!(fx.account().join("msg/file/2024-02").join(name).is_file());
+    }
+    for original in guarded {
+        let (path, bytes) = original?;
+        assert_eq!(fs::read(path)?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn quarantine_must_be_same_volume_and_outside_root() -> Result<()> {
     let fx = setup()?;
     // 隔离区在微信目录内 → 拒绝

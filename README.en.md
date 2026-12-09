@@ -37,6 +37,7 @@ usage — strictly read-only, fully local, reversible cleanup.
 | **Contacts & groups** | Contact search, labels, group members, group announcements | `contacts` |
 | **Statistics** | Sender rankings, hourly distribution, message types | `stats` |
 | **Favorites & emoji** | Favorite search and export, emoji URL extraction and batch download | `favorites` / `emoji` |
+| **Official Account articles** | Query local pushes, archive selected articles, and search and export offline copies | `articles` |
 | **Disk audit** | Totals, per-chat ranking, file details, snapshots and diffs | `storage` |
 | **Quarantined cleanup** | Plan → review → execute → restore; nothing is unrecoverable before `gc --force` | `clean` |
 
@@ -57,10 +58,48 @@ wxkit storage chats --top 20 --json   # disk usage ranking
 wxkit clean plan --json      # preview the suggested cleanup set
 ```
 
+## Find and archive Official Account articles
+
+```bash
+wxkit articles status --json
+wxkit articles accounts --json
+wxkit articles list --keyword keyword --json
+wxkit articles new --peek --json
+wxkit articles fetch --url 'https://mp.weixin.qq.com/s/ARTICLE_ID' --json
+wxkit articles search 'phrase in the article' --json
+wxkit articles export-archive --id ARCHIVE_ID --out archived-articles --json
+wxkit articles usage --json
+```
+
+Local queries report the coverage of locally available push records. `fetch` accepts selected public links or a UTF-8 `--urls-file` with one link per line. Each archive includes Markdown, HTML, metadata, and any downloaded images. Use `--no-images` for text-only archives. Videos link back to the original. Exported directories keep their images alongside the documents for offline use.
+
+If push shards are missing keys, run `wxkit keys sync --scope articles --reuse-local`. It checks already validated keys from the same account against each shard and saves the matches locally.
+
+If an article requires access verification, open the original in a regular browser and save it as a complete webpage once the article is visible. Keep the companion `_files` folder next to the HTML. Import with `wxkit articles import-html --file article.html --url ORIGINAL_URL`. The import reads locally saved JPEG, PNG, GIF, and WebP files. Remote-only images are marked as missing.
+
+Both `fetch` and `import-html` accept `--max-html-mib`, `--max-images`, `--max-image-mib`, and `--max-total-image-mib`. Their defaults are 8 MiB, 48 images, 5 MiB, and 24 MiB respectively. These limits apply to each article in a single attempt. A partial archive with saved retry data can fetch missing images directly from their saved URLs. Older archives without retry data need to fetch the original page first.
+
+## Search multiple chats and inspect a message
+
+```bash
+wxkit messages search 'meeting notes' --chat 'Team A' --chat 'Team B' --type file --limit 50 --json
+wxkit messages search 'I will' --chat 'Team A' --sender 'Alice' --since 2026-12-08 --until 2026-12-08 --tz +08:00 --json
+wxkit messages context --chat 'Team A' --server-id 123456 --before 3 --after 3 --json
+wxkit messages attachments --chat 'Team A' --server-id 123456 --json
+wxkit messages attachments --chat 'Team A' --server-id 123456 --file 'msg/file/2026-12/budget.pdf' --out './export/budget.pdf' --json
+wxkit clean export-files --chat 'Team A' --out './export' --preview --json
+wxkit contacts detail 'contact name or WeChat ID' --json
+wxkit messages export --chat 'Team A' --format txt --out chat.txt --json
+```
+
+Repeat `--chat`, `--sender`, and `--type` to include multiple values. Use `--sender @me` to find your own messages. The keyword is optional when filtering by sender or type. `--tz` applies a fixed offset to dates and times without an explicit offset. Continue with `next_cursor` and the same filters. `skipped_shards` reports gaps in the query.
+
+Context and attachment lookups also accept `--local-id`. Review any `candidate` identified by filename and size. Supply the reported `relative_path` as `--file` to copy a selected attachment to a new output file. A bulk `--preview` reports attribution and planned copies before exporting. Chat-filtered bulk copies require ownership in the file path.
+
 ## Three promises
 
 1. **Read-only queries**: querying and auditing never write into the WeChat data directory.
-2. **Runs locally**: no network, nothing uploaded; database keys stay on your machine (mode 0600).
+2. **Runs locally.** Queries, search, and export run offline. Explicit emoji downloads and article fetches request the selected links and media. Database keys stay on your machine (mode 0600 on Unix).
 3. **Reversible cleanup**: files are moved into a quarantine with a manifest first;
    `restore` puts them back and `gc --force` is the only destructive step — chat
    databases and backups are never touched.
