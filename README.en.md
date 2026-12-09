@@ -108,6 +108,22 @@ Full threat model: [SECURITY.md](SECURITY.md).
 
 ## Use it with an agent
 
+**MCP server** — add one entry to your client's MCP config (Claude Desktop, Cursor, OpenCode, etc.):
+
+```json
+{
+  "mcpServers": {
+    "wxkit": { "command": "wxkit", "args": ["mcp"] }
+  }
+}
+```
+
+Multiple accounts? Set `"args": ["mcp", "--wxid", "wxid_xxx"]`.
+
+The client then gets 15 read-only tools (sessions, message search, contacts, disk usage, cleanup preview) — ask in plain language and the agent picks the tool. Cleanup tools expose read-only preview only; no destructive operation is reachable through MCP.
+
+**Agent skill** — standard workflows with confirm-and-rollback protocol:
+
 ```bash
 npx skills add liusheng22/skills --skill wxkit
 ```

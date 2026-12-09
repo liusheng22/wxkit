@@ -130,7 +130,23 @@ wxkit messages export --chat '项目群' --format txt --out chat.txt --json
 
 ## 交给 Agent
 
-配套 Agent Skill 覆盖查询、盘点与清理的标准工作流（含确认与回滚协议）：
+两种方式让 Claude / Cursor / OpenCode 直接调用 wxkit：
+
+**MCP 服务器**（推荐）——在客户端的 MCP 配置里加一条：
+
+```json
+{
+  "mcpServers": {
+    "wxkit": { "command": "wxkit", "args": ["mcp"] }
+  }
+}
+```
+
+多账号时显式指定：`"args": ["mcp", "--wxid", "wxid_xxx"]`。
+
+配置后 Agent 自动获得 15 个只读工具（会话、消息搜索、联系人、磁盘盘点、清理预览等），直接用中文提问即可：“看看我微信最近 30 天和谁聊得最多”“微信占了 80GB，帮我看哪些能清”。清理工具只提供只读预览，不暴露删除操作。
+
+**Agent Skill**——覆盖查询、盘点与清理的标准工作流（含确认与回滚协议）：
 
 ```bash
 npx skills add liusheng22/skills --skill wxkit
