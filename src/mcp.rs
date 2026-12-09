@@ -24,7 +24,10 @@ pub fn run(extra_globals: &[String]) -> Result<()> {
         let message: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(_) => {
-                write_message(&mut stdout, error_response(&Value::Null, -32700, "Parse error"))?;
+                write_message(
+                    &mut stdout,
+                    error_response(&Value::Null, -32700, "Parse error"),
+                )?;
                 continue;
             }
         };
@@ -37,7 +40,8 @@ pub fn run(extra_globals: &[String]) -> Result<()> {
         let params = message.get("params").cloned().unwrap_or(json!({}));
         let response = match method {
             "initialize" => Ok(initialize(&params)),
-            "ping" => Ok(json!({})),            "tools/list" => Ok(json!({ "tools": tools() })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
             "tools/call" => call_tool(&params, extra_globals),
             _ => Ok(error_response(&id, -32601, "Method not found")),
         };
@@ -45,7 +49,10 @@ pub fn run(extra_globals: &[String]) -> Result<()> {
             Ok(value) => value,
             Err(error) => error_response(&id, -32603, &format!("{error:#}")),
         };
-        write_message(&mut stdout, json!({"jsonrpc":"2.0","id":id,"result":result}))?;
+        write_message(
+            &mut stdout,
+            json!({"jsonrpc":"2.0","id":id,"result":result}),
+        )?;
     }
     Ok(())
 }
@@ -168,11 +175,17 @@ fn validate_arguments(schema: &Value, arguments: &Value) -> std::result::Result<
 }
 
 fn as_str(arguments: &Value, key: &str) -> Option<String> {
-    arguments.get(key).and_then(Value::as_str).map(str::to_string)
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 fn as_usize(arguments: &Value, key: &str) -> Option<usize> {
-    arguments.get(key).and_then(Value::as_u64).map(|v| v as usize)
+    arguments
+        .get(key)
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
 }
 
 fn as_str_list(arguments: &Value, key: &str) -> Vec<String> {
@@ -339,7 +352,10 @@ fn build_argv(tool: &str, args: &Value, extra_globals: &[String]) -> Result<Vec<
             push_flag(&mut argv, "--chat");
             push_value(&mut argv, &required_str(args, "chat")?);
             push_flag(&mut argv, "--format");
-            push_value(&mut argv, &as_str(args, "format").unwrap_or_else(|| "md".to_string()));
+            push_value(
+                &mut argv,
+                &as_str(args, "format").unwrap_or_else(|| "md".to_string()),
+            );
             if let Some(out) = as_str(args, "out") {
                 push_flag(&mut argv, "--out");
                 push_value(&mut argv, &out);
