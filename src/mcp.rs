@@ -6,8 +6,8 @@
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
-use std::process::{Command as Process, Stdio};
+use std::io::{BufRead, Read, Seek, Write};
+use std::process::Command as Process;
 use std::time::{Duration, Instant};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -99,10 +99,14 @@ fn call_tool(params: &Value, extra_globals: &[String]) -> Result<Value> {
     }
     let argv = build_argv(name, &arguments, extra_globals)?;
     let started = Instant::now();
+    // 输出写入临时文件而不是管道：大体积 JSON 会占满管道缓冲区，
+    // 导致子进程永远阻塞在 write 上，父进程只能等到超时。
+    let mut out_file = tempfile::tempfile().context("无法创建临时文件")?;
+    let mut err_file = tempfile::tempfile().context("无法创建临时文件")?;
     let mut child = Process::new(std::env::current_exe()?)
         .args(&argv)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(out_file.try_clone().context("无法复制临时文件句柄")?)
+        .stderr(err_file.try_clone().context("无法复制临时文件句柄")?)
         .spawn()
         .context("无法启动 wxkit 子进程")?;
     let timeout = Duration::from_secs(
@@ -112,9 +116,13 @@ fn call_tool(params: &Value, extra_globals: &[String]) -> Result<Value> {
             .unwrap_or(DEFAULT_TIMEOUT_SECS),
     );
     let mut timed_out = false;
+    let mut status: Option<std::process::ExitStatus> = None;
     loop {
         match child.try_wait()? {
-            Some(_) => break,
+            Some(s) => {
+                status = Some(s);
+                break;
+            }
             None if started.elapsed() > timeout => {
                 timed_out = true;
                 let _ = child.kill();
@@ -124,16 +132,19 @@ fn call_tool(params: &Value, extra_globals: &[String]) -> Result<Value> {
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     }
-    let output = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    out_file.seek(std::io::SeekFrom::Start(0))?;
+    out_file.read_to_string(&mut stdout)?;
+    err_file.seek(std::io::SeekFrom::Start(0))?;
+    err_file.read_to_string(&mut stderr)?;
     if timed_out {
         return Ok(text_result(
             format!("命令超时（超过 {} 秒未完成）。", timeout.as_secs()),
             true,
         ));
     }
-    if !output.status.success() {
+    if !status.unwrap_or_default().success() {
         let detail = if stderr.trim().is_empty() {
             stdout.trim().to_string()
         } else {
