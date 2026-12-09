@@ -110,6 +110,8 @@ Full threat model: [SECURITY.md](SECURITY.md).
 
 **MCP server** — add one entry to your client's MCP config (Claude Desktop, Cursor, OpenCode, etc.):
 
+MCP Registry name: `mcp-name: io.github.liusheng22/wxkit`
+
 ```json
 {
   "mcpServers": {

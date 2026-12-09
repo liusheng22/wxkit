@@ -7,6 +7,12 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-09
+
+### Added
+
+- README 加入 MCP Registry 所需的 `mcp-name` 归属标记（crates.io 校验用），并新增官方 MCP Registry 的 `server.json` 元数据。
+
 ## [0.7.0] - 2026-12-09
 
 ### Added

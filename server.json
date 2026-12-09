@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.liusheng22/wxkit",
+  "title": "wxkit",
+  "description": "Offline reader and auditor for WeChat 4.x local databases: chats, messages, attachments, articles.",
+  "repository": {
+    "url": "https://github.com/liusheng22/wxkit",
+    "source": "github"
+  },
+  "version": "0.7.1",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "wxkit",
+      "version": "0.7.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
