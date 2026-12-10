@@ -7,6 +7,7 @@
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Seek, Write};
+use std::path::PathBuf;
 use std::process::Command as Process;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_TIMEOUT_SECS: u64 = 900;
 
 pub fn run(extra_globals: &[String]) -> Result<()> {
+    spawn_warmup(extra_globals);
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -61,6 +63,77 @@ fn write_message(stdout: &mut std::io::Stdout, message: Value) -> Result<()> {
     writeln!(stdout, "{message}")?;
     stdout.flush()?;
     Ok(())
+}
+
+/// 后台预热：把账号下 session/message/contact 库的明文快照提前建好。
+/// snapshot() 对已有缓存是毫秒级返回，所以与前台查询的锁竞争可以忽略。
+/// 只写 stderr 日志（stdout 是 MCP 通道），任何失败都不影响服务器。
+fn spawn_warmup(extra_globals: &[String]) {
+    if std::env::var("WXKIT_MCP_WARMUP").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let args = extra_globals.to_vec();
+    let spawned = std::thread::Builder::new()
+        .name("wxkit-warmup".into())
+        .spawn(move || match warm_cache(&args) {
+            Ok(count) => eprintln!("wxkit mcp: warmup complete ({count} databases ready)"),
+            Err(error) => eprintln!("wxkit mcp: warmup skipped: {error:#}"),
+        });
+    if let Err(error) = spawned {
+        eprintln!("wxkit mcp: warmup thread unavailable: {error}");
+    }
+}
+
+fn warm_cache(extra_globals: &[String]) -> Result<usize> {
+    let mut dir: Option<PathBuf> = None;
+    let mut wxid: Option<String> = None;
+    let mut rest = extra_globals.iter();
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--wechat-data-dir" => dir = rest.next().map(PathBuf::from),
+            "--wxid" => wxid = rest.next().cloned(),
+            _ => {}
+        }
+    }
+    let root = crate::core::paths::data_root(dir.as_deref())?;
+    let mut accounts = crate::core::accounts::discover(&root)?;
+    if let Some(wxid) = &wxid {
+        accounts.retain(|a| &a.wxid == wxid);
+    }
+    let home = crate::core::paths::home()?;
+    let (data, cache_dir) = crate::platform::storage(&home);
+    let mut warmed = 0;
+    for account in &accounts {
+        let store = match crate::core::keystore::Store::load(&data, &account.wxid) {
+            Ok(store) => store,
+            Err(error) => {
+                eprintln!(
+                    "wxkit mcp: warmup {}: keys unavailable: {error:#}",
+                    account.wxid
+                );
+                continue;
+            }
+        };
+        let dbs = account.scan()?;
+        for db in dbs
+            .iter()
+            .filter(|d| matches!(d.category, "session" | "message" | "contact"))
+        {
+            match crate::core::cache::snapshot(
+                &root,
+                &cache_dir,
+                &account.wxid,
+                db,
+                store.keys.get(&db.rel_path),
+            ) {
+                Ok(_) => warmed += 1,
+                Err(error) => {
+                    eprintln!("wxkit mcp: warmup {}: {error:#}", db.rel_path);
+                }
+            }
+        }
+    }
+    Ok(warmed)
 }
 
 fn initialize(params: &Value) -> Value {

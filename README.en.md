@@ -122,6 +122,8 @@ MCP Registry name: `mcp-name: io.github.liusheng22/wxkit`
 
 Multiple accounts? Set `"args": ["mcp", "--wxid", "wxid_xxx"]`.
 
+On startup the MCP server pre-builds plaintext snapshots of your message databases in the background, so the first query is fast instead of waiting for a full decrypt pass. Disable with `WXKIT_MCP_WARMUP=0`; tune per-call timeout with `WXKIT_MCP_TIMEOUT_SECS`.
+
 The client then gets 15 read-only tools (sessions, message search, contacts, disk usage, cleanup preview) — ask in plain language and the agent picks the tool. Cleanup tools expose read-only preview only; no destructive operation is reachable through MCP.
 
 **Agent skill** — standard workflows with confirm-and-rollback protocol:
