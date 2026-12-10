@@ -44,6 +44,9 @@
 所有命令支持 `--json`，参数与 JSON 契约见
 [skill 仓库的命令参考](https://github.com/liusheng22/skills/tree/main/skills/wxkit)。
 
+> 只要表情包导出？同作者的 [export-wechat-emoji](https://github.com/liusheng22/export-wechat-emoji)
+> 提供一键 GUI 导出（macOS / Linux / Windows），还能批量导入飞书、企微、钉钉。
+
 ## 快速开始
 
 ```bash

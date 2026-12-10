@@ -126,6 +126,8 @@ On startup the MCP server pre-builds plaintext snapshots of your message databas
 
 The client then gets 15 read-only tools (sessions, message search, contacts, disk usage, cleanup preview) — ask in plain language and the agent picks the tool. Cleanup tools expose read-only preview only; no destructive operation is reachable through MCP.
 
+> Only need emoji export? The same author's [export-wechat-emoji](https://github.com/liusheng22/export-wechat-emoji) offers a one-click GUI (macOS / Linux / Windows) for importing into Feishu, WeCom and DingTalk.
+
 **Agent skill** — standard workflows with confirm-and-rollback protocol:
 
 ```bash
