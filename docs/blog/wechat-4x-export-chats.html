@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微信 4.x 聊天记录导出：不降级、不上传、一条命令</title>
+<style>
+  :root{
+    --ink:#1a1d21; --paper:#fcfcf9; --muted:#6b7280; --rule:#d8d5cc; --accent:#0f62fe;
+    --code-bg:#f4f3ee; --hero:#e9e7df;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);
+    font:17px/1.72 Georgia,"Times New Roman",serif;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:680px;margin:0 auto;padding:0 24px}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .masthead{border-bottom:1px solid var(--rule);padding:18px 0;display:flex;
+    justify-content:space-between;align-items:baseline;
+    font:600 13px/1 -apple-system,"Segoe UI",sans-serif}
+  .masthead nav a{color:var(--muted);margin-left:18px}
+  header.article{padding:56px 0 8px}
+  .eyebrow{font:600 12px/1 -apple-system,"Segoe UI",sans-serif;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--muted)}
+  h1{font-size:42px;line-height:1.15;margin:14px 0 12px;font-weight:700;
+    letter-spacing:-.01em}
+  .deck{font-size:20px;line-height:1.5;color:#3f444a;margin:0 0 18px}
+  .byline{font:400 13px/1.6 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    border-top:1px solid var(--rule);padding-top:12px}
+  .hero{margin:28px 0 6px;background:var(--hero);aspect-ratio:16/9;
+    display:flex;align-items:flex-end;color:#3a3f45}
+  .hero pre{margin:0;padding:20px 22px;font:13px/1.5 "SF Mono",Menlo,monospace;
+    white-space:pre-wrap;overflow:hidden;width:100%}
+  .figcap{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  main p{margin:22px 0}
+  h2{font:700 26px/1.25 -apple-system,"Segoe UI",sans-serif;letter-spacing:-.01em;
+    margin:44px 0 10px}
+  .pull{border-left:3px solid var(--accent);padding:6px 0 6px 22px;margin:34px 0}
+  .pull p{font-size:24px;line-height:1.4;margin:0;font-weight:700;color:var(--ink)}
+  figure{margin:30px 0}
+  figure pre{margin:0;background:var(--code-bg);border:1px solid var(--rule);
+    padding:16px 18px;font:13px/1.55 "SF Mono",Menlo,monospace;overflow-x:auto}
+  figcaption{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  blockquote{margin:26px 0;padding:2px 22px;border-left:3px solid var(--rule);
+    color:#3f444a;font-style:italic}
+  ul,ol{padding-left:24px}li{margin:8px 0}
+  code{font:14px "SF Mono",Menlo,monospace;background:var(--code-bg);
+    padding:1px 5px;border-radius:3px}
+  pre code{background:none;padding:0}
+  table{border-collapse:collapse;width:100%;margin:24px 0;
+    font:14px/1.5 -apple-system,"Segoe UI",sans-serif}
+  th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;
+    vertical-align:top}
+  th{background:var(--code-bg);font-weight:600}
+  footer.author{margin-top:52px;border-top:1px solid var(--rule);padding-top:22px;
+    display:flex;gap:16px;align-items:flex-start}
+  .avatar{width:44px;height:44px;border-radius:50%;background:var(--ink);color:#fff;
+    display:flex;align-items:center;justify-content:center;
+    font:600 16px -apple-system,sans-serif;flex:none}
+  .related{margin-top:44px;border-top:1px solid var(--rule);padding-top:24px}
+  .related h3{font:600 13px/1 -apple-system,sans-serif;letter-spacing:.12em;
+    text-transform:uppercase;color:var(--muted)}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .card{border:1px solid var(--rule);padding:12px;font:14px/1.5 -apple-system,sans-serif}
+  .card .thumb{height:64px;background:var(--hero);margin-bottom:10px}
+  .card b{display:block;margin-bottom:4px}
+  .card span{color:var(--muted);font-size:13px}
+  @media(max-width:640px){h1{font-size:32px}.cards{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="masthead" data-od-id="masthead">
+  <div>LIU SHENG</div>
+  <nav><a href="https://github.com/liusheng22/wxkit">wxkit</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/CHANGELOG.md">changelog</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">security</a></nav>
+</div>
+
+<header class="article" data-od-id="headline">
+  <div class="eyebrow">实用教程</div>
+  <h1>微信 4.x 聊天记录导出：不降级、不上传、一条命令</h1>
+  <p class="deck">PyWxDump 们停在 3.x 之后，4.x 用户陷入了「降级换数据」的怪圈。其实本地库格式已经被逆向清楚，这篇文章讲怎么离线、只读、完整地把聊天记录导出来。</p>
+  <div class="byline">刘胜 · 傍晚写 Rust CLI 工具 · 2026年12月</div>
+</header>
+<div class="hero" data-od-id="hero">
+<pre>$ wxkit messages export --chat wxid_example --format md --out ~/Desktop/聊天记录.md
+  [1/1] message-0.db ... ok
+  导出 1,204 条消息 → /Users/you/Desktop/聊天记录.md</pre>
+</div>
+<p class="figcap">一条命令，把指定会话的全部聊天记录导出为 Markdown。</p>
+
+<main data-od-id="body">
+
+<p>微信 4.x 之后，老一批开源工具（PyWxDump、留痕、MemoTrace……）陆续失效，
+很多人的第一反应是「降级回 3.9」。降级要备份、重装、重新登录，最后数据还
+未必完整。其实 4.x 的本地数据库格式已经有人逆向清楚了，读取本身不难——
+这篇文章讲怎么在不降级、不登录第三方服务、不把数据传给任何人的前提下，
+把你自己的聊天记录完整导出来。</p>
+
+<h2>先说清楚：数据在你电脑上，不在腾讯服务器</h2>
+
+<p>PC/Mac 版微信的所有聊天记录都落在本地：<code>~/Library/Containers/com.tencent.xinWeChat/</code>
+（macOS）或 <code>%APPDATA%\Tencent\xwechat_files</code>（Windows，4.x 新版路径）。
+这些库是 SQLCipher 加密的，每个库有独立的 32 字节密钥，密钥只存在于运行中的
+微信进程内存里。所以流程是：先从本机同步密钥，再离线解密读取。</p>
+
+<div class="pull"><p>全程只读。查询和导出不写微信数据目录一个字节；密钥保存在本机
+（权限 0600），没有任何上传。</p></div>
+
+<h2>三步上手</h2>
+
+<p><strong>第一步，安装。</strong>Rust 用户 <code>cargo install wxkit</code>；
+其他人直接到 <a href="https://github.com/liusheng22/wxkit/releases">GitHub Releases</a>
+下载对应平台的二进制（macOS 单文件约 4MB），也可以
+<code>brew install liusheng22/wxkit/wxkit</code>。</p>
+
+<p><strong>第二步，同步密钥。</strong>需要微信在本机登录过一次。工具会启动一个
+临时副本来读取内存中的密钥（macOS 上因为签名限制），或直接读 Windows 的注册表
+和进程内存，密钥经密码学校验后才落盘：</p>
+
+<figure><pre>$ wxkit keys sync
+macOS: quit WeChat first. launching a temporary copy for capture...
+  已捕获 4/4: message/message_resource.db ...
+  keys stored (0600)</pre></figure>
+
+<p><strong>第三步，查询和导出。</strong></p>
+
+<figure><pre>$ wxkit accounts --json              # 有几个账号、多少个库
+$ wxkit sessions list --json --limit 20   # 会话列表
+$ wxkit messages list --chat 某群ID --since 2026-01-01 --json
+$ wxkit messages export --chat 某群ID --format md --out ~/Desktop/导出.md
+$ wxkit contacts search 老张 --json</pre></figure>
+
+<h2>能导出什么，不能导出什么</h2>
+
+<table>
+<tr><th>内容</th><th>支持</th><th>说明</th></tr>
+<tr><td>文字消息、引用、@</td><td>✅</td><td>含撤回前的原文（库里留了）</td></tr>
+<tr><td>图片 / 文件 / 语音 / 视频</td><td>✅ 定位 + 复制</td><td>通过 protobuf 资源索引归属到会话</td></tr>
+<tr><td>公众号文章</td><td>✅</td><td>可归档正文和图片，离线搜索</td></tr>
+<tr><td>收藏夹</td><td>✅</td><td>列表、搜索、导出</td></tr>
+<tr><td>手机端独有的消息</td><td>❌</td><td>本机库只含本机收发记录，以电脑端为准</td></tr>
+</table>
+
+<h2>常见问题</h2>
+
+<p><strong>微信必须退出吗？</strong>同步密钥时需要完全退出（避免第二个进程抢锁）；
+之后的查询、导出不需要，微信正常开着就行。</p>
+
+<p><strong>会被封号吗？</strong>工具不碰微信进程、不碰网络协议、只读本地文件，
+没有触发风控的路径。</p>
+
+<p><strong>数据安全吗？</strong>所有处理在本机完成，密钥落盘权限 0600，
+代码开源（<a href="https://github.com/liusheng22/wxkit">github.com/liusheng22/wxkit</a>），
+威胁模型见 SECURITY.md。</p>
+
+<p>如果你更习惯让 AI 帮你查，wxkit 还内置了 MCP 服务器，
+Claude / Codex 可以直接调用，见
+<a href="https://liusheng22.github.io/wxkit/blog/agent-wechat-mcp.html">这篇</a>。</p>
+
+</main>
+
+<div class="related" data-od-id="related">
+  <h3>相关</h3>
+  <div class="cards">
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/wechat-4x-local-database-format.html">
+      <div class="thumb"></div><b>4.x 数据库格式</b>
+      <span>页布局、WAL、分片、zstd、FTS。</span></a>
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/agent-wechat-mcp.html">
+      <div class="thumb"></div><b>让 Agent 查你的微信</b>
+      <span>Claude / Codex + wxkit MCP。</span></a>
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/wechat-80gb-cleanup.html">
+      <div class="thumb"></div><b>微信占了 80GB 怎么清</b>
+      <span>盘点、安全清理、可回滚。</span></a>
+  </div>
+</div>
+<footer class="author" data-od-id="author">
+  <div class="avatar">LS</div>
+  <div><strong>Liu Sheng</strong><br>
+  Builds command-line tools in Rust in the evenings; maintains wxkit.</div>
+</footer>
+
+<div class="related" data-od-id="related">
+  <h3>Series</h3>
+  <div class="cards">
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/wechat-4x-local-database-format.html">
+      <div class="thumb"></div><b>2. The format, explained</b>
+      <span>Pages, WAL, sharding, zstd, FTS.</span></a>
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/mapping-media-files-to-chats.html">
+      <div class="thumb"></div><b>3. Mapping media files to chats</b>
+      <span>The protobuf index nobody documented.</span></a>
+    <a class="card" href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">
+      <div class="thumb"></div><b>Mapping doc</b>
+      <span>Field-by-field notes with hit rates.</span></a>
+  </div>
+</div>
+
+</div>
+</body>
+</html>

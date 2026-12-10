@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微信占了 80GB：先盘点，再清理，全程可撤销</title>
+<style>
+  :root{
+    --ink:#1a1d21; --paper:#fcfcf9; --muted:#6b7280; --rule:#d8d5cc; --accent:#0f62fe;
+    --code-bg:#f4f3ee; --hero:#e9e7df;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);
+    font:17px/1.72 Georgia,"Times New Roman",serif;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:680px;margin:0 auto;padding:0 24px}
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .masthead{border-bottom:1px solid var(--rule);padding:18px 0;display:flex;
+    justify-content:space-between;align-items:baseline;
+    font:600 13px/1 -apple-system,"Segoe UI",sans-serif}
+  .masthead nav a{color:var(--muted);margin-left:18px}
+  header.article{padding:56px 0 8px}
+  .eyebrow{font:600 12px/1 -apple-system,"Segoe UI",sans-serif;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--muted)}
+  h1{font-size:42px;line-height:1.15;margin:14px 0 12px;font-weight:700;
+    letter-spacing:-.01em}
+  .deck{font-size:20px;line-height:1.5;color:#3f444a;margin:0 0 18px}
+  .byline{font:400 13px/1.6 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    border-top:1px solid var(--rule);padding-top:12px}
+  .hero{margin:28px 0 6px;background:var(--hero);aspect-ratio:16/9;
+    display:flex;align-items:flex-end;color:#3a3f45}
+  .hero pre{margin:0;padding:20px 22px;font:13px/1.5 "SF Mono",Menlo,monospace;
+    white-space:pre-wrap;overflow:hidden;width:100%}
+  .figcap{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  main p{margin:22px 0}
+  h2{font:700 26px/1.25 -apple-system,"Segoe UI",sans-serif;letter-spacing:-.01em;
+    margin:44px 0 10px}
+  .pull{border-left:3px solid var(--accent);padding:6px 0 6px 22px;margin:34px 0}
+  .pull p{font-size:24px;line-height:1.4;margin:0;font-weight:700;color:var(--ink)}
+  figure{margin:30px 0}
+  figure pre{margin:0;background:var(--code-bg);border:1px solid var(--rule);
+    padding:16px 18px;font:13px/1.55 "SF Mono",Menlo,monospace;overflow-x:auto}
+  figcaption{font:400 13px/1.5 -apple-system,"Segoe UI",sans-serif;color:var(--muted);
+    margin:8px 0 0}
+  blockquote{margin:26px 0;padding:2px 22px;border-left:3px solid var(--rule);
+    color:#3f444a;font-style:italic}
+  ul,ol{padding-left:24px}li{margin:8px 0}
+  code{font:14px "SF Mono",Menlo,monospace;background:var(--code-bg);
+    padding:1px 5px;border-radius:3px}
+  pre code{background:none;padding:0}
+  table{border-collapse:collapse;width:100%;margin:24px 0;
+    font:14px/1.5 -apple-system,"Segoe UI",sans-serif}
+  th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;
+    vertical-align:top}
+  th{background:var(--code-bg);font-weight:600}
+  footer.author{margin-top:52px;border-top:1px solid var(--rule);padding-top:22px;
+    display:flex;gap:16px;align-items:flex-start}
+  .avatar{width:44px;height:44px;border-radius:50%;background:var(--ink);color:#fff;
+    display:flex;align-items:center;justify-content:center;
+    font:600 16px -apple-system,sans-serif;flex:none}
+  .related{margin-top:44px;border-top:1px solid var(--rule);padding-top:24px}
+  .related h3{font:600 13px/1 -apple-system,sans-serif;letter-spacing:.12em;
+    text-transform:uppercase;color:var(--muted)}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .card{border:1px solid var(--rule);padding:12px;font:14px/1.5 -apple-system,sans-serif}
+  .card .thumb{height:64px;background:var(--hero);margin-bottom:10px}
+  .card b{display:block;margin-bottom:4px}
+  .card span{color:var(--muted);font-size:13px}
+  @media(max-width:640px){h1{font-size:32px}.cards{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="masthead" data-od-id="masthead">
+  <div>LIU SHENG</div>
+  <nav><a href="https://github.com/liusheng22/wxkit">wxkit</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/CHANGELOG.md">changelog</a>
+  <a href="https://github.com/liusheng22/wxkit/blob/main/SECURITY.md">security</a></nav>
+</div>
+
+<header class="article" data-od-id="headline">
+  <div class="eyebrow">实用教程</div>
+  <h1>微信占了 80GB：先盘点，再清理，全程可撤销</h1>
+  <p class="deck">清缓存最怕的不是清不掉，而是清完聊天记录里的图片全变叹号。这篇文章讲怎么先看清楚每一 GB 是什么，再做一次可以回滚的清理。</p>
+  <div class="byline">刘胜 · 傍晚写 Rust CLI 工具 · 2026年12月</div>
+</header>
+<div class="hero" data-od-id="hero">
+<pre>$ wxkit storage summary
+  总占用 83.7 GB（1,042,376 个文件）
+  cache 2.1 GB · temp 0.6 GB · 缩略图 6.3 GB · 视频封面 1.1 GB
+  建议清理（只读预览）→ 12.4 GB 可释放</pre>
+</div>
+<p class="figcap">先盘点，再动手。全程只读，清理前有完整预览。</p>
+
+<main data-od-id="body">
+
+<p>微信用久了占掉几十 GB 是常态：媒体在库里存一份，缓存目录再存一份，
+缩略图、封面、迁移残留各占一块。市面上清「微信缓存」的工具基本都是把
+整个 Media 目录一锅端——后果是打开聊天记录时图片全变成叹号，甚至聊天
+数据库本身被误伤。这篇文章讲一个稳妥的做法：先弄清每一 GB 是什么，
+再决定清什么，清理本身可撤销。</p>
+
+<h2>第一步：搞清楚 80GB 里都有什么</h2>
+
+<figure><pre>$ wxkit storage summary --media-only   # 只扫媒体，不读数据库
+$ wxkit storage chats --top 20         # 每个会话占了多少
+$ wxkit storage files --min-size 100M --ext mp4 --limit 50</pre></figure>
+
+<p>4.x 的目录里，<code>db_storage</code> 是聊天数据库（绝对不能动），
+<code>msg/attach</code> 是图片原件，<code>msg/video</code> 是视频，
+<code>cache/temp</code> 是缓存和临时文件，<code>migrate</code> 是版本迁移残留。
+wxkit 的盘点会把每一类的大小、文件数、去重和硬链接关系都列出来。</p>
+
+<h2>第二步：哪些能清，哪些不能</h2>
+
+<table>
+<tr><th>类别</th><th>判断</th></tr>
+<tr><td>cache / temp / migrate</td><td>可清，微信会自己重建</td></tr>
+<tr><td>缩略图（thumb）</td><td>仅当本地存在原件或高清版时才清，默认校验</td></tr>
+<tr><td>图片原件（img-orig）</td><td>谨慎——清了聊天里的图就没了</td></tr>
+<tr><td>db_storage / 密钥 / 配置</td><td>永不进入候选，代码层面禁止</td></tr>
+</table>
+
+<div class="pull"><p>清理的唯一入口是隔离区：文件先移动到微信目录外的隔离区，
+记录清单，任何一步都能整体回滚。唯一物理删除是 <code>gc --force</code>，且永远
+碰不到聊天数据库和备份。</p></div>
+
+<h2>第三步：预览 → 执行 → 确认</h2>
+
+<figure><pre>$ wxkit clean plan                  # 只读预览：清什么、释放多少
+$ wxkit clean plan --kind cache,temp --details
+$ wxkit clean run --execute --yes   # 移入隔离区（不是删除）
+$ wxkit clean verify --batch <批次>
+$ wxkit clean restore --batch <批次>   # 后悔了一键放回原位</pre></figure>
+
+<p>几条护栏值得知道：24 小时内修改过的文件默认跳过；被多个会话共享的
+硬链接文件默认跳过；执行前确认微信完全退出；超过 20GB 或 20 万文件要
+二次确认。</p>
+
+<p>本机实测：83.7GB 的目录里，cache + temp 就有 2.1GB，
+缩略图 + 视频封面约 7GB，而这些都不影响聊天内容本身。</p>
+
+<h2>为什么不用系统自带的「清理缓存」</h2>
+
+<p>微信自带的清理按钮一次只能清整个分类，粒度太粗；第三方清理工具大多
+按文件名匹配，容易误伤。离线工具的优势是能读库：知道每个文件属于哪个
+会话、是否还有原件、是否被共享——判断依据从「猜」变成「查」。</p>
+
+<p>工具开源在 <a href="https://github.com/liusheng22/wxkit">github.com/liusheng22/wxkit</a>，
+格式逆向的细节见
+<a href="https://liusheng22.github.io/wxkit/blog/wechat-4x-local-database-format.html">这篇</a>。</p>
+
+</main>
+
+<div class="related" data-od-id="related">
+  <h3>相关</h3>
+  <div class="cards">
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/wechat-4x-export-chats.html">
+      <div class="thumb"></div><b>4.x 聊天记录导出</b>
+      <span>不降级、不上传、一条命令。</span></a>
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/mapping-media-files-to-chats.html">
+      <div class="thumb"></div><b>媒体与会话归属</b>
+      <span>protobuf 资源索引。</span></a>
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/agent-wechat-mcp.html">
+      <div class="thumb"></div><b>让 Agent 查你的微信</b>
+      <span>Claude / Codex + wxkit MCP。</span></a>
+  </div>
+</div>
+<footer class="author" data-od-id="author">
+  <div class="avatar">LS</div>
+  <div><strong>Liu Sheng</strong><br>
+  Builds command-line tools in Rust in the evenings; maintains wxkit.</div>
+</footer>
+
+<div class="related" data-od-id="related">
+  <h3>Series</h3>
+  <div class="cards">
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/wechat-4x-local-database-format.html">
+      <div class="thumb"></div><b>2. The format, explained</b>
+      <span>Pages, WAL, sharding, zstd, FTS.</span></a>
+    <a class="card" href="https://liusheng22.github.io/wxkit/blog/mapping-media-files-to-chats.html">
+      <div class="thumb"></div><b>3. Mapping media files to chats</b>
+      <span>The protobuf index nobody documented.</span></a>
+    <a class="card" href="https://github.com/liusheng22/wxkit/blob/main/docs/media-mapping.md">
+      <div class="thumb"></div><b>Mapping doc</b>
+      <span>Field-by-field notes with hit rates.</span></a>
+  </div>
+</div>
+
+</div>
+</body>
+</html>
