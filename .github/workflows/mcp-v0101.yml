@@ -1,0 +1,81 @@
+name: Publish wxkit v0.10.1 to MCP Registry
+on:
+  push:
+    branches: [release/mcp-v0.10.1]
+permissions:
+  id-token: write
+jobs:
+  verify-installers:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - name: Verify released package and installer
+        shell: python
+        run: |
+          import functools, hashlib, http.server, os, pathlib, subprocess, tempfile, threading, urllib.request
+          version = "v0.10.1"
+          base = f"https://github.com/liusheng22/wxkit/releases/download/{version}"
+          windows = os.name == "nt"
+          archive = "wxkit-x86_64-windows.zip" if windows else "wxkit-x86_64-unknown-linux-gnu.tar.gz"
+          installer = "install-wxkit.cmd" if windows else "install-wxkit.sh"
+          def fetch(url):
+              return urllib.request.urlopen(url, timeout=60).read()
+          with tempfile.TemporaryDirectory(prefix="wxkit-release-") as tmp:
+              root = pathlib.Path(tmp)
+              script = root / installer
+              script.write_bytes(fetch(f"{base}/{installer}"))
+              source = fetch(f"https://raw.githubusercontent.com/liusheng22/wxkit/{version}/scripts/{installer}")
+              assert script.read_bytes().replace(b"\r\n", b"\n") == source.replace(b"\r\n", b"\n")
+              manifest = fetch(f"{base}/SHA256SUMS")
+              expected = dict((name, digest) for digest, name in (line.split() for line in manifest.decode().splitlines()))
+              package = fetch(f"{base}/{archive}")
+              assert hashlib.sha256(package).hexdigest() == expected[archive]
+              install_dir = root / "installed with spaces"
+              env = dict(os.environ, INSTALL_DIR=str(install_dir), WXKIT_VERSION=version, WXKIT_NO_PATH_MODIFY="1")
+              command = ["cmd", "/d", "/c", str(script)] if windows else ["bash", str(script)]
+              subprocess.run(command, env=env, check=True, timeout=180)
+              binary = install_dir / ("wxkit.exe" if windows else "wxkit")
+              assert subprocess.check_output([str(binary), "--version"], text=True).strip() == "wxkit 0.10.1"
+              before = hashlib.sha256(binary.read_bytes()).hexdigest()
+              mirror = root / "mirror"
+              assets = mirror / "test/wxkit/releases/download" / version
+              assets.mkdir(parents=True)
+              (assets / "SHA256SUMS").write_bytes(manifest)
+              (assets / archive).write_bytes(package + b"tampered")
+              handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(mirror))
+              server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+              thread = threading.Thread(target=server.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  env.update(WXKIT_REPO="test/wxkit", WXKIT_DOWNLOAD_BASE=f"http://127.0.0.1:{server.server_port}", NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
+                  failed = subprocess.run(command, env=env, capture_output=True, timeout=60)
+                  assert failed.returncode != 0
+                  assert b"SHA-256" in failed.stdout + failed.stderr
+                  assert hashlib.sha256(binary.read_bytes()).hexdigest() == before
+                  assert subprocess.check_output([str(binary), "--version"], text=True).strip() == "wxkit 0.10.1"
+              finally:
+                  server.shutdown()
+                  server.server_close()
+                  thread.join()
+          print("Verified release checksum, installer, version and rejection of a tampered package")
+
+  publish:
+    needs: verify-installers
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify published metadata and register wxkit
+        run: |
+          set -euo pipefail
+          curl -fsSLO --retry 3 https://raw.githubusercontent.com/liusheng22/wxkit/3af738cc0cf39adb6e9a9e313794cde5f0645e7f/server.json
+          echo '30ae7ab35fef703143790ca131e5c4a8be1c429b640cecccf76f55a6eb5c57cb  server.json' | sha256sum -c -
+          curl -fsSLO --retry 3 https://github.com/modelcontextprotocol/registry/releases/download/v1.8.34/mcp-publisher_linux_amd64.tar.gz
+          echo '30151c42b54148b753b35822aad96b3c408455adbd253a88a41acf94b00a8692  mcp-publisher_linux_amd64.tar.gz' | sha256sum -c -
+          tar -xzf mcp-publisher_linux_amd64.tar.gz mcp-publisher
+          ./mcp-publisher validate
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing
