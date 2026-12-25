@@ -10,7 +10,7 @@ use crate::{
         self, article_archive, article_saved, article_workflow, articles, clean, clean_plan,
         contact::{self, ContactBook},
         emoji, favorite, image_dat, message, message_attachment, session, sns, stats, storage,
-        storage_snapshot, voice, watch, Databases,
+        storage_snapshot, voice, watch, wxgf, Databases,
     },
     platform,
 };
@@ -863,6 +863,12 @@ enum Media {
         /// 手动覆盖 XOR 密钥
         #[arg(long, value_name = "HEX_BYTE")]
         xor_key: Option<String>,
+        /// WXGF/HEVC 图片处理模式（auto 优先调用 ffmpeg 转码，无解码器时保留原始 wxgf）
+        #[arg(long, value_enum, default_value_t = wxgf::Mode::Auto)]
+        wxgf: wxgf::Mode,
+        /// 自定义 WXGF/HEVC 解码命令，使用 {input} 和 {output} 占位符
+        #[arg(long)]
+        decoder_cmd: Option<String>,
         /// 允许覆盖已存在的目标图片
         #[arg(long)]
         overwrite: bool,
@@ -1008,6 +1014,17 @@ enum Messages {
         /// 图片 XOR 密钥（两位十六进制）
         #[arg(long, requires = "decrypt", value_name = "HEX_BYTE")]
         xor_key: Option<String>,
+        /// WXGF/HEVC 图片处理模式（auto 优先调用 ffmpeg 转码，无解码器时保留原始 wxgf）
+        #[arg(
+            long,
+            requires = "decrypt",
+            value_enum,
+            default_value_t = wxgf::Mode::Auto
+        )]
+        wxgf: wxgf::Mode,
+        /// 自定义 WXGF/HEVC 解码命令，使用 {input} 和 {output} 占位符
+        #[arg(long, requires = "decrypt")]
+        decoder_cmd: Option<String>,
     },
     /// 导出单个会话的聊天记录
     Export {
@@ -1255,6 +1272,8 @@ impl Cli {
             out,
             aes_key,
             xor_key,
+            wxgf,
+            decoder_cmd,
             overwrite,
         }) = &self.command
         {
@@ -1281,7 +1300,12 @@ impl Cli {
                 aes_key.as_deref(),
                 xor_key.as_deref(),
             )?;
-            let rows = image_dat::export(&root, input, out, &keys, *overwrite)?;
+            let wxgf_opts = wxgf::TranscodeOptions {
+                mode: *wxgf,
+                decoder_cmd: decoder_cmd.as_deref(),
+                prefer_png: false,
+            };
+            let rows = image_dat::export(&root, input, out, &keys, *overwrite, &wxgf_opts)?;
             return self.print_rows(
                 &rows,
                 &[
@@ -2434,6 +2458,8 @@ impl Cli {
                 decrypt,
                 aes_key,
                 xor_key,
+                wxgf,
+                decoder_cmd,
             } => {
                 let chat = resolve_chat_username(dbs, &book, &target.chat)?;
                 let result = message::context(dbs, &book, &chat, target.ids.id()?, 0, 0, false)?;
@@ -2474,13 +2500,19 @@ impl Cli {
                             )
                         })
                         .transpose()?;
-                    let copied = message_attachment::export_file(
+                    let wxgf_opts = wxgf::TranscodeOptions {
+                        mode: *wxgf,
+                        decoder_cmd: decoder_cmd.as_deref(),
+                        prefer_png: false,
+                    };
+                    let copied = message_attachment::export_file_with_options(
                         dbs.root,
                         account_root,
                         report,
                         file,
                         out,
                         keys.as_ref(),
+                        &wxgf_opts,
                     )?;
                     output["export"] = serde_json::to_value(copied)?;
                 }

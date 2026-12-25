@@ -140,6 +140,26 @@ pub fn export_file(
     out: &Path,
     keys: Option<&image_dat::Keys>,
 ) -> Result<ExportedFile> {
+    export_file_with_options(
+        wechat_root,
+        account_root,
+        report,
+        selected,
+        out,
+        keys,
+        &super::wxgf::TranscodeOptions::default(),
+    )
+}
+
+pub fn export_file_with_options(
+    wechat_root: &Path,
+    account_root: &Path,
+    report: &Report,
+    selected: &Path,
+    out: &Path,
+    keys: Option<&image_dat::Keys>,
+    wxgf_opts: &super::wxgf::TranscodeOptions<'_>,
+) -> Result<ExportedFile> {
     ensure!(
         matches!(report.status, Status::Located | Status::Candidate),
         "本次定位结果没有可导出的附件文件"
@@ -193,7 +213,15 @@ pub fn export_file(
     let (bytes, decrypted) = if let Some(keys) = keys {
         let data = image_dat::read_image(&input)?;
         let read = data.len();
-        let image = image_dat::decode(data, keys)?;
+        let mut opts = wxgf_opts.clone();
+        if opts.mode == super::wxgf::Mode::Auto
+            && out
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        {
+            opts.prefer_png = true;
+        }
+        let image = image_dat::decode_with_options(data, keys, &opts)?;
         temporary.write_all(&image.bytes)?;
         (
             read as u64,
