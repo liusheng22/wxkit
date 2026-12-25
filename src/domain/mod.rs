@@ -25,6 +25,7 @@ pub mod storage;
 pub mod storage_snapshot;
 pub mod voice;
 pub mod watch;
+pub mod wxgf;
 
 use crate::core::{accounts::Db, cache, keystore::Store, paths::outside_source};
 use anyhow::{Context, Result};

@@ -386,6 +386,191 @@ fn attachment_decryption_is_opt_in() -> Result<()> {
     f.assert_readonly()
 }
 
+#[test]
+fn wxgf_cli_transcode_and_html_degrades_to_thumb() -> Result<()> {
+    use aes::{
+        cipher::{BlockEncrypt, KeyInit},
+        Aes128,
+    };
+    let mut f = Fixture::new()?;
+    f.db("contact/contact.db", true, contacts)?;
+    f.db("message/message_2.db", true, |db| {
+        messages(db, 2)?;
+        db.execute_batch(&format!(
+            "INSERT INTO Msg_{:x}(local_id,server_id,local_type,sort_seq,real_sender_id,create_time,message_content) VALUES(9,999,3,100,7,120,'image')",
+            md5::compute(ROOM)
+        ))?;
+        Ok(())
+    })?;
+    let hash = "fedcba9876543210fedcba9876543210";
+    f.db("message/message_resource.db", true, |db| {
+        db.execute_batch(
+            "CREATE TABLE ChatName2Id(user_name);
+             INSERT INTO ChatName2Id VALUES ('demo@chatroom');
+             CREATE TABLE MessageResourceInfo(message_id,chat_id,message_local_id,message_svr_id,message_create_time,packed_info);
+             CREATE TABLE MessageResourceDetail(message_id,size,packed_info);",
+        )?;
+        let packed = [&[0x12, 0x22, 0x0a, 0x20], hash.as_bytes()].concat();
+        db.execute(
+            "INSERT INTO MessageResourceInfo VALUES(10,1,9,999,120,?)",
+            [packed],
+        )?;
+        Ok(())
+    })?;
+    let rel_orig = format!("msg/attach/{:x}/2026-11/Img/{hash}.dat", md5::compute(ROOM));
+    let rel_thumb = format!(
+        "msg/attach/{:x}/2026-11/Img/{hash}_t.dat",
+        md5::compute(ROOM)
+    );
+    let src_orig = f.root.join(ACCOUNT).join(&rel_orig);
+    let src_thumb = f.root.join(ACCOUNT).join(&rel_thumb);
+    fs::create_dir_all(src_orig.parent().unwrap())?;
+
+    let key = b"abcdefghijklmnop";
+    let body = b"\x40\x01\x0c\x01\xff\xff\x01\x60";
+    let mut nalu = b"\x00\x00\x00\x01".to_vec();
+    nalu.extend_from_slice(body);
+    let mut wxgf = b"wxgf\x0f".to_vec();
+    wxgf.resize(15, 0);
+    wxgf.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+    wxgf.extend_from_slice(&nalu);
+
+    let encrypt_v2 = |plain: &[u8]| -> Vec<u8> {
+        let mut block: [u8; 16] = plain[..16].try_into().unwrap();
+        Aes128::new(key.into()).encrypt_block((&mut block).into());
+        let mut out = b"\x07\x08V2\x08\x07\x10\0\0\0\x02\0\0\0\0".to_vec();
+        out.extend_from_slice(&block);
+        out.extend_from_slice(&plain[16..plain.len() - 2]);
+        out.extend(plain[plain.len() - 2..].iter().map(|b| b ^ 0x55));
+        out
+    };
+    let enc_wxgf = encrypt_v2(&wxgf);
+    let thumb_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9";
+    let enc_thumb = encrypt_v2(thumb_jpg);
+    fs::write(&src_orig, &enc_wxgf)?;
+    fs::write(&src_thumb, &enc_thumb)?;
+    f.import()?;
+    f.json(&[
+        "media",
+        "key",
+        "set",
+        "--sample",
+        src_orig.to_str().unwrap(),
+        "--aes-key",
+        "abcdefghijklmnop",
+        "--xor-key",
+        "55",
+    ])?;
+
+    // 1. media decrypt --wxgf raw 输出原始 WXGF
+    let raw_out = f.tmp.path().join("raw.wxgf");
+    let raw_rows = f.json(&[
+        "media",
+        "decrypt",
+        "--in",
+        src_orig.to_str().unwrap(),
+        "--out",
+        raw_out.to_str().unwrap(),
+        "--wxgf",
+        "raw",
+    ])?;
+    assert_eq!(raw_rows[0]["format"], "v2");
+    assert_eq!(raw_rows[0]["image_type"], "wxgf");
+    assert_eq!(fs::read(&raw_out)?, wxgf);
+
+    // 2. messages attachments --decrypt --wxgf auto --decoder-cmd 转码为 JPG
+    let mock_dir = f.tmp.path().join("mock");
+    fs::create_dir_all(&mock_dir)?;
+    let fixture = mock_dir.join("out.jpg");
+    fs::write(&fixture, thumb_jpg)?;
+    #[cfg(windows)]
+    let decoder_cmd = {
+        let script = mock_dir.join("mock.ps1");
+        fs::write(
+            &script,
+            format!(
+                "Copy-Item -LiteralPath '{}' -Destination $args[1] -Force",
+                fixture.display().to_string().replace('\'', "''"),
+            ),
+        )?;
+        format!(
+            r#"powershell -NoProfile -ExecutionPolicy Bypass -File "{}" "{{input}}" "{{output}}""#,
+            script.display()
+        )
+    };
+    #[cfg(not(windows))]
+    let decoder_cmd = {
+        let script = mock_dir.join("mock.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncp '{}' \"$2\"\n",
+                fixture.display().to_string().replace('\'', "'\\''"),
+            ),
+        )?;
+        format!(r#"sh "{}" "{{input}}" "{{output}}""#, script.display())
+    };
+    let jpg_out = f.tmp.path().join("transcoded.jpg");
+    let att = f.json(&[
+        "messages",
+        "attachments",
+        "--chat",
+        "测试群",
+        "--server-id",
+        "999",
+        "--file",
+        &rel_orig,
+        "--out",
+        jpg_out.to_str().unwrap(),
+        "--decrypt",
+        "--wxgf",
+        "auto",
+        "--decoder-cmd",
+        &decoder_cmd,
+    ])?;
+    assert_eq!(att["export"]["decrypted_format"], "v2");
+    assert_eq!(att["export"]["image_type"], "jpg");
+    assert_eq!(fs::read(&jpg_out)?, thumb_jpg);
+
+    // 3. 无 ffmpeg 时 HTML --with-media 不输出 .wxgf，而是优雅降级到 JPEG 缩略图。
+    let empty_bin = f.tmp.path().join("empty_bin");
+    fs::create_dir_all(&empty_bin)?;
+    let html = f.tmp.path().join("wxgf_chat.html");
+    let out = super::wave2::cli(&f)
+        .env("PATH", &empty_bin)
+        .args([
+            "messages",
+            "export",
+            "--chat",
+            ROOM,
+            "--format",
+            "html",
+            "--with-media",
+            "--out",
+            html.to_str().unwrap(),
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = super::json(out);
+    assert_eq!(report["media_exported"], 1);
+    assert_eq!(report["degraded_to_thumb"], true);
+    assert_eq!(report["degraded_media_count"], 1);
+    let html_text = fs::read_to_string(&html)?;
+    assert!(!html_text.contains(".wxgf"));
+    assert!(html_text.contains(".jpg"));
+    let assets = f.tmp.path().join("wxgf_chat_assets");
+    for entry in fs::read_dir(&assets)? {
+        let name = entry?.file_name().to_string_lossy().to_lowercase();
+        assert!(!name.ends_with(".wxgf"), "unexpected wxgf asset: {name}");
+    }
+    f.assert_readonly()
+}
+
 fn timeline(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE SnsTimeLine(tid INTEGER,user_name TEXT,content TEXT,pack_info_buf TEXT);
         INSERT INTO SnsTimeLine VALUES(4,'guest','<TimelineObject><createTime>50000</createTime><contentDesc>旧动态</contentDesc></TimelineObject>',X'80');")?;
