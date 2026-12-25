@@ -55,111 +55,6 @@ pub fn kind(username: &str, local_type: i64) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn labels_only_use_top_level_length_delimited_field_30() {
-        let mut bytes = vec![0x08, 0x81, 1, 0x11]; // varint、fixed64
-        bytes.extend([0; 8]);
-        bytes.extend([0x1d, 0, 0, 0, 0, 0x23, 0xf2, 1, 1, b'9', 0x24]); // fixed32、group
-        bytes.extend([0x2a, 4, 0xf2, 1, 1, b'9']); // 其他 length-delimited 字段
-        bytes.extend([0xf2, 1, 6]);
-        bytes.extend(b"1,5,12");
-        bytes.extend([0xf2, 1, 1, b'1']);
-        assert_eq!(label_ids(&bytes), Some(vec![1, 5, 12]));
-        for invalid in [&[0xf2, 1, 9][..], &[0xff; 10], &[0x23], &[0x0f], &[0x24]] {
-            assert_eq!(label_ids(invalid), None);
-        }
-    }
-
-    #[test]
-    fn kind_precedence_and_chat_resolution() -> Result<()> {
-        for (id, ty, expected) in [
-            ("gh_x@chatroom", 1, "group"),
-            ("gh_x", 1, "official"),
-            ("filehelper", 1, "system"),
-            ("wxid_x", 0, "person"),
-            ("old_id", 1, "person"),
-            ("service", 0, "other"),
-        ] {
-            assert_eq!(kind(id, ty), expected);
-        }
-        let mut book = ContactBook::default();
-        for i in 0..12 {
-            let mut c = Contact::unnamed(format!("wxid_{i:02}"));
-            c.nick_name = "同名".into();
-            c.alias = format!("Alice{i:02}");
-            c.remark = "wxid_00".into();
-            book.contacts.insert(c.username.clone(), c);
-        }
-        assert_eq!(book.resolve_chat("wxid_00")?.unwrap().username, "wxid_00");
-        assert_eq!(book.resolve_chat("ICE04")?.unwrap().username, "wxid_04");
-        let error = book.resolve_chat("同名").err().unwrap().to_string();
-        assert_eq!(error.matches('(').count(), 10);
-        assert!(!error.contains("wxid_10"));
-        Ok(())
-    }
-
-    #[test]
-    fn detail_prefers_username_and_exact_alias_and_reads_profile_fields() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(
-            "CREATE TABLE contact(username, local_type, remark, nick_name, alias,
-                remark_quan_pin, remark_pin_yin_initial, pin_yin_initial, quan_pin,
-                description, big_head_url, small_head_url, extra_buffer);
-             INSERT INTO contact VALUES
-                ('wxid_friend',1,'好友备注','小李','Alice',NULL,NULL,NULL,NULL,
-                 '备注描述','https://example.invalid/large',NULL,x'2206e4bda0e5a5bd'),
-                ('wxid_other',1,'Alice','Alice','Another',NULL,NULL,NULL,NULL,
-                 NULL,NULL,NULL,NULL),
-                ('Alice',1,NULL,'用户名优先','Else',NULL,NULL,NULL,NULL,
-                 NULL,NULL,NULL,NULL);",
-        )?;
-        let book = ContactBook::load(&db)?;
-        assert_eq!(detail(&db, &book, "Alice")?.contact.username, "Alice");
-        let profile = detail(&db, &book, "  ALICE  ")?;
-        assert_eq!(profile.contact.username, "wxid_friend");
-        assert_eq!(profile.contact.kind, "person");
-        assert_eq!(profile.signature.as_deref(), Some("你好"));
-        assert_eq!(profile.description.as_deref(), Some("备注描述"));
-        assert_eq!(
-            profile.big_head_url.as_deref(),
-            Some("https://example.invalid/large")
-        );
-        assert!(profile.small_head_url.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn detail_keeps_older_schemas_and_reports_ambiguity() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(
-            "CREATE TABLE contact(username, local_type, remark, nick_name, alias,
-                remark_quan_pin, remark_pin_yin_initial, pin_yin_initial, quan_pin);
-             INSERT INTO contact VALUES
-                ('wxid_1',1,NULL,'同名','Shared',NULL,NULL,NULL,NULL),
-                ('wxid_2',1,NULL,'同名','shared',NULL,NULL,NULL,NULL),
-                ('wxid_3',1,NULL,'可搜索',NULL,'FindMe',NULL,NULL,NULL);",
-        )?;
-        let book = ContactBook::load(&db)?;
-        let profile = detail(&db, &book, "find")?;
-        assert_eq!(profile.contact.username, "wxid_3");
-        assert!(profile.description.is_none());
-        assert!(profile.signature.is_none());
-        assert!(profile.big_head_url.is_none());
-        assert!(profile.small_head_url.is_none());
-        for query in ["Shared", "同名"] {
-            let error = detail(&db, &book, query).err().unwrap().to_string();
-            assert!(error.contains("wxid_1"));
-            assert!(error.contains("wxid_2"));
-        }
-        assert!(detail(&db, &book, "未知").is_err());
-        Ok(())
-    }
-}
-
 impl Contact {
     fn unnamed(username: String) -> Self {
         let kind = kind(&username, 0);
@@ -753,4 +648,109 @@ pub fn announcements(
         },
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_only_use_top_level_length_delimited_field_30() {
+        let mut bytes = vec![0x08, 0x81, 1, 0x11]; // varint、fixed64
+        bytes.extend([0; 8]);
+        bytes.extend([0x1d, 0, 0, 0, 0, 0x23, 0xf2, 1, 1, b'9', 0x24]); // fixed32、group
+        bytes.extend([0x2a, 4, 0xf2, 1, 1, b'9']); // 其他 length-delimited 字段
+        bytes.extend([0xf2, 1, 6]);
+        bytes.extend(b"1,5,12");
+        bytes.extend([0xf2, 1, 1, b'1']);
+        assert_eq!(label_ids(&bytes), Some(vec![1, 5, 12]));
+        for invalid in [&[0xf2, 1, 9][..], &[0xff; 10], &[0x23], &[0x0f], &[0x24]] {
+            assert_eq!(label_ids(invalid), None);
+        }
+    }
+
+    #[test]
+    fn kind_precedence_and_chat_resolution() -> Result<()> {
+        for (id, ty, expected) in [
+            ("gh_x@chatroom", 1, "group"),
+            ("gh_x", 1, "official"),
+            ("filehelper", 1, "system"),
+            ("wxid_x", 0, "person"),
+            ("old_id", 1, "person"),
+            ("service", 0, "other"),
+        ] {
+            assert_eq!(kind(id, ty), expected);
+        }
+        let mut book = ContactBook::default();
+        for i in 0..12 {
+            let mut c = Contact::unnamed(format!("wxid_{i:02}"));
+            c.nick_name = "同名".into();
+            c.alias = format!("Alice{i:02}");
+            c.remark = "wxid_00".into();
+            book.contacts.insert(c.username.clone(), c);
+        }
+        assert_eq!(book.resolve_chat("wxid_00")?.unwrap().username, "wxid_00");
+        assert_eq!(book.resolve_chat("ICE04")?.unwrap().username, "wxid_04");
+        let error = book.resolve_chat("同名").err().unwrap().to_string();
+        assert_eq!(error.matches('(').count(), 10);
+        assert!(!error.contains("wxid_10"));
+        Ok(())
+    }
+
+    #[test]
+    fn detail_prefers_username_and_exact_alias_and_reads_profile_fields() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE contact(username, local_type, remark, nick_name, alias,
+                remark_quan_pin, remark_pin_yin_initial, pin_yin_initial, quan_pin,
+                description, big_head_url, small_head_url, extra_buffer);
+             INSERT INTO contact VALUES
+                ('wxid_friend',1,'好友备注','小李','Alice',NULL,NULL,NULL,NULL,
+                 '备注描述','https://example.invalid/large',NULL,x'2206e4bda0e5a5bd'),
+                ('wxid_other',1,'Alice','Alice','Another',NULL,NULL,NULL,NULL,
+                 NULL,NULL,NULL,NULL),
+                ('Alice',1,NULL,'用户名优先','Else',NULL,NULL,NULL,NULL,
+                 NULL,NULL,NULL,NULL);",
+        )?;
+        let book = ContactBook::load(&db)?;
+        assert_eq!(detail(&db, &book, "Alice")?.contact.username, "Alice");
+        let profile = detail(&db, &book, "  ALICE  ")?;
+        assert_eq!(profile.contact.username, "wxid_friend");
+        assert_eq!(profile.contact.kind, "person");
+        assert_eq!(profile.signature.as_deref(), Some("你好"));
+        assert_eq!(profile.description.as_deref(), Some("备注描述"));
+        assert_eq!(
+            profile.big_head_url.as_deref(),
+            Some("https://example.invalid/large")
+        );
+        assert!(profile.small_head_url.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn detail_keeps_older_schemas_and_reports_ambiguity() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE contact(username, local_type, remark, nick_name, alias,
+                remark_quan_pin, remark_pin_yin_initial, pin_yin_initial, quan_pin);
+             INSERT INTO contact VALUES
+                ('wxid_1',1,NULL,'同名','Shared',NULL,NULL,NULL,NULL),
+                ('wxid_2',1,NULL,'同名','shared',NULL,NULL,NULL,NULL),
+                ('wxid_3',1,NULL,'可搜索',NULL,'FindMe',NULL,NULL,NULL);",
+        )?;
+        let book = ContactBook::load(&db)?;
+        let profile = detail(&db, &book, "find")?;
+        assert_eq!(profile.contact.username, "wxid_3");
+        assert!(profile.description.is_none());
+        assert!(profile.signature.is_none());
+        assert!(profile.big_head_url.is_none());
+        assert!(profile.small_head_url.is_none());
+        for query in ["Shared", "同名"] {
+            let error = detail(&db, &book, query).err().unwrap().to_string();
+            assert!(error.contains("wxid_1"));
+            assert!(error.contains("wxid_2"));
+        }
+        assert!(detail(&db, &book, "未知").is_err());
+        Ok(())
+    }
 }

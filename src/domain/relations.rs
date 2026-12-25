@@ -89,7 +89,7 @@ fn bond(
     let n = items.len() - split;
     let rate = n as f64 / recent as f64;
     let base = split as f64 / baseline as f64;
-    let change = (split != 0).then(|| rate / base - 1.);
+    let change = (split != 0).then_some(rate / base - 1.);
     let distribution = |items: &[(i64, &str)]| {
         let sent = items.iter().filter(|m| m.1 == "self").count();
         let received = items.iter().filter(|m| m.1 == "other").count();
