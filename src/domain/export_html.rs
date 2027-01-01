@@ -782,6 +782,22 @@ fn export_media(
     keys: &image_dat::Keys,
     assets: &Path,
 ) -> Result<Media> {
+    export_media_with_options(
+        dbs,
+        target,
+        keys,
+        assets,
+        &crate::domain::wxgf::TranscodeOptions::default(),
+    )
+}
+
+fn export_media_with_options(
+    dbs: &Databases<'_>,
+    target: attachment::Target<'_>,
+    keys: &image_dat::Keys,
+    assets: &Path,
+    wxgf_opts: &crate::domain::wxgf::TranscodeOptions<'_>,
+) -> Result<Media> {
     let account = dbs.root.join(dbs.wxid);
     let report = attachment::locate(dbs, &account, attachment::Target { ..target })?;
     if let Some(payload) = &report.database_payload {
@@ -828,13 +844,14 @@ fn export_media(
         }
         fs::create_dir_all(assets)?;
         let temp = tempfile::tempdir_in(assets)?;
-        let copy = match attachment::export_file(
+        let copy = match attachment::export_file_with_options(
             dbs.root,
             &account,
             &report,
             &item.relative_path,
             &temp.path().join("image"),
             Some(keys),
+            wxgf_opts,
         ) {
             Ok(copy) => copy,
             Err(e) => {
@@ -851,6 +868,13 @@ fn export_media(
             }
         };
         let ext = copy.decrypted.context("图片格式未知")?.image_type;
+        if ext == "wxgf" {
+            // 未转码的 WXGF 不能直接作为 HTML/Markdown 图片，继续尝试高清或缩略图回退。
+            if !matches!(failure, Media::MissingKey) {
+                failure = Media::DecodeError;
+            }
+            continue;
+        }
         let bytes = image_dat::read_image(&fs::File::open(copy.path)?)?;
         let name = format!("{:x}.{ext}", Sha256::digest(&bytes));
         let target = assets.join(&name);

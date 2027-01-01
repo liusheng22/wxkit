@@ -318,7 +318,18 @@ fn custom(cmd: &str, input: &Path, output: &Path, asr: Option<&Asr>) -> Result<P
     Ok(process)
 }
 
-fn installed(name: &str) -> bool {
+pub(super) fn run_decoder_cmd(
+    cmd: &str,
+    input: &Path,
+    output: &Path,
+    dir: &Path,
+    label: &str,
+) -> Result<()> {
+    execute(&mut custom(cmd, input, output, None)?, dir, label)?;
+    Ok(())
+}
+
+pub(super) fn installed(name: &str) -> bool {
     env::var_os("PATH").is_some_and(|p| {
         env::split_paths(&p).any(|d| {
             d.join(format!("{name}{}", env::consts::EXE_SUFFIX))
@@ -329,7 +340,7 @@ fn installed(name: &str) -> bool {
 const AUDIO_LIMIT: u64 = 64 * 1024 * 1024;
 const TEXT_LIMIT: u64 = 4 * 1024 * 1024;
 
-fn bounded(file: fs::File, limit: u64, label: &str) -> Result<Vec<u8>> {
+pub(super) fn bounded(file: fs::File, limit: u64, label: &str) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= limit,
@@ -372,7 +383,7 @@ fn model_fingerprint(path: &Path, backend: &str) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 
-fn execute(p: &mut Process, dir: &Path, label: &str) -> Result<Vec<u8>> {
+pub(super) fn execute(p: &mut Process, dir: &Path, label: &str) -> Result<Vec<u8>> {
     let timeout = env::var("WXKIT_VOICE_CMD_TIMEOUT_SECS")
         .ok()
         .map(|s| s.parse::<u64>())

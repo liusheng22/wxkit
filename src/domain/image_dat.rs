@@ -23,10 +23,13 @@ const MAGIC: &[(&str, &[u8])] = &[
     ("gif", b"GIF87a"),
     ("gif", b"GIF89a"),
     ("webp", b"RIFF"),
+    ("wxgf", b"wxgf"),
     ("bmp", b"BM"),
     ("tif", b"II*\0"),
     ("tif", b"MM\0*"),
 ];
+const HEIC_BRANDS: &[&[u8; 4]] = &[b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"];
+const AVIF_BRANDS: &[&[u8; 4]] = &[b"avif", b"avis"];
 
 type Candidate = ([u8; 16], Option<u8>);
 
@@ -403,10 +406,28 @@ pub(super) fn validate(kind: &str, bytes: &[u8]) -> Result<()> {
         }
         "bmp" => valid_bmp(bytes),
         "tif" => bytes.len() >= 8,
+        "wxgf" => super::wxgf::parse_partitions(bytes).is_ok(),
+        "heic" | "avif" => valid_isobmff(kind, bytes),
         _ => true,
     };
     ensure!(valid, "图片结构不完整，请检查文件或 XOR 密钥");
     Ok(())
+}
+
+fn valid_isobmff(kind: &str, bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    if !(16..=bytes.len()).contains(&box_size) {
+        return false;
+    }
+    let brands = if kind == "avif" {
+        AVIF_BRANDS
+    } else {
+        HEIC_BRANDS
+    };
+    brands.iter().any(|brand| &bytes[8..12] == *brand)
 }
 
 fn valid_bmp(bytes: &[u8]) -> bool {
@@ -443,9 +464,29 @@ fn identify(bytes: &[u8], key: u8) -> Option<&'static str> {
             .get(offset..offset + magic.len())
             .is_some_and(|head| head.iter().zip(magic).all(|(a, b)| a ^ key == *b))
     };
-    MAGIC.iter().find_map(|&(ext, magic)| {
-        (matches(0, magic) && (ext != "webp" || matches(8, b"WEBP"))).then_some(ext)
-    })
+    MAGIC
+        .iter()
+        .find_map(|&(ext, magic)| {
+            (matches(0, magic) && (ext != "webp" || matches(8, b"WEBP"))).then_some(ext)
+        })
+        .or_else(|| {
+            if !matches(4, b"ftyp") {
+                return None;
+            }
+            if key == 0 {
+                let box_size = u32::from_be_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
+                if box_size < 16 {
+                    return None;
+                }
+            }
+            if HEIC_BRANDS.iter().any(|brand| matches(8, *brand)) {
+                Some("heic")
+            } else if AVIF_BRANDS.iter().any(|brand| matches(8, *brand)) {
+                Some("avif")
+            } else {
+                None
+            }
+        })
 }
 
 fn tail_key(image_type: &str, bytes: &[u8], size: usize) -> Option<u8> {
@@ -498,19 +539,21 @@ pub fn decode(mut bytes: Vec<u8>, keys: &Keys) -> Result<Image> {
                 bytes,
             });
         }
-        let (key, image_type) = MAGIC
+        let (image_type, decoded) = MAGIC
             .iter()
             .find_map(|(_, magic)| {
                 let key = keys.xor.unwrap_or(*bytes.first()? ^ magic[0]);
-                identify(&bytes, key).map(|ext| (key, ext))
+                let ext = identify(&bytes, key)?;
+                let mut decoded = bytes.clone();
+                decoded.iter_mut().for_each(|b| *b ^= key);
+                validate(ext, &decoded).ok()?;
+                Some((ext, decoded))
             })
             .context("无法识别图片文件头，请检查文件完整性或 XOR 密钥")?;
-        bytes.iter_mut().for_each(|b| *b ^= key);
-        validate(image_type, &bytes)?;
         return Ok(Image {
             format: "xor",
             image_type,
-            bytes,
+            bytes: decoded,
         });
     }
     ensure!(bytes.len() >= 15, "图片头部截断");
@@ -577,6 +620,21 @@ pub fn decode(mut bytes: Vec<u8>, keys: &Keys) -> Result<Image> {
     })
 }
 
+pub fn decode_with_options(
+    bytes: Vec<u8>,
+    keys: &Keys,
+    wxgf_opts: &super::wxgf::TranscodeOptions<'_>,
+) -> Result<Image> {
+    let mut image = decode(bytes, keys)?;
+    if image.image_type == "wxgf" {
+        if let Some((image_type, transcoded)) = super::wxgf::transcode(&image.bytes, wxgf_opts)? {
+            image.image_type = image_type;
+            image.bytes = transcoded;
+        }
+    }
+    Ok(image)
+}
+
 #[derive(Serialize)]
 pub struct Export {
     input: PathBuf,
@@ -593,6 +651,7 @@ pub fn export(
     out: &Path,
     keys: &Keys,
     overwrite: bool,
+    wxgf_opts: &super::wxgf::TranscodeOptions<'_>,
 ) -> Result<Vec<Export>> {
     let input = input.canonicalize()?;
     let directory = input.is_dir();
@@ -664,7 +723,17 @@ pub fn export(
             }
             Err(e) => return Err(e),
         };
-        let image = decode(bytes, keys).with_context(|| format!("解密失败：{}", file.display()))?;
+        let mut item_opts = wxgf_opts.clone();
+        if !directory
+            && item_opts.mode == super::wxgf::Mode::Auto
+            && out
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        {
+            item_opts.prefer_png = true;
+        }
+        let image = decode_with_options(bytes, keys, &item_opts)
+            .with_context(|| format!("解密失败：{}", file.display()))?;
         let path = if directory {
             let target = out
                 .join(file.strip_prefix(&input)?)
@@ -759,10 +828,14 @@ mod tests {
                 "jpg" => plain.extend_from_slice(b"\xff\xd9"),
                 "png" => plain.extend_from_slice(b"IEND\xaeB\x60\x82"),
                 "gif" => plain.push(b';'),
+                "wxgf" => {
+                    plain = synthetic_wxgf(15, b"\x00\x00\x00\x01", b"\x40\x01\x0c\x01\xff\xff");
+                }
                 _ => {}
             }
             for key in [0, 0x91] {
-                let result = decode(plain.iter().map(|b| b ^ key).collect(), &Keys::default())?;
+                let result = decode(plain.iter().map(|b| b ^ key).collect(), &Keys::default())
+                    .with_context(|| format!("ext={ext} key={key:#x}"))?;
                 assert_eq!(result.format, if key == 0 { "plaintext" } else { "xor" });
                 assert_eq!(result.image_type, ext);
                 assert_eq!(result.bytes, plain);
@@ -933,6 +1006,103 @@ mod tests {
                 decode(data, &Keys::parse(Some(value), Some("0x5A"))?)?.bytes,
                 webp
             );
+        }
+        Ok(())
+    }
+
+    fn synthetic_wxgf(header_len: u8, start_code: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"wxgf");
+        out.push(header_len);
+        out.resize(usize::from(header_len), 0);
+        // 至少留出 4 字节大端长度头（当 header_len 较小时额外垫零）
+        if out.len() < 9 {
+            out.resize(9, 0);
+        }
+        let mut nalu = start_code.to_vec();
+        nalu.extend_from_slice(body);
+        out.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+        out.extend_from_slice(&nalu);
+        out
+    }
+
+    #[test]
+    fn v2_wxgf_heic_and_avif_decode() -> Result<()> {
+        let key = b"0123456789abcdef";
+        let keys = Keys::parse(Some("0123456789abcdef"), Some("5a"))?;
+
+        let wxgf = synthetic_wxgf(15, b"\x00\x00\x00\x01", b"\x40\x01\x0c\x01\xff\xff\x01\x60");
+        let enc_wxgf = encrypted(V2, key, &wxgf, 16, 4, true);
+        let decoded = decode(enc_wxgf.clone(), &keys)?;
+        assert_eq!(decoded.format, "v2");
+        assert_eq!(decoded.image_type, "wxgf");
+        assert_eq!(decoded.bytes, wxgf);
+
+        // 错误密钥、缺少 XOR 密钥、无 XOR 段、分片损坏均应符合预期。
+        assert!(decode(
+            enc_wxgf.clone(),
+            &Keys::parse(Some("aaaaaaaaaaaaaaaa"), Some("5a"))?
+        )
+        .is_err());
+        let no_xor_err = decode(
+            enc_wxgf.clone(),
+            &Keys::parse(Some("0123456789abcdef"), None)?,
+        )
+        .err()
+        .expect("expected MissingKey");
+        assert!(no_xor_err.is::<MissingKey>());
+        let enc_no_tail = encrypted(V2, key, &wxgf, 16, 0, true);
+        assert_eq!(
+            decode(enc_no_tail, &Keys::parse(Some("0123456789abcdef"), None)?)?.bytes,
+            wxgf
+        );
+        let mut bad_part = wxgf.clone();
+        bad_part[15..19].copy_from_slice(&999u32.to_be_bytes());
+        let enc_bad_part = encrypted(V2, key, &bad_part, 16, 0, true);
+        assert!(decode(enc_bad_part, &keys).is_err());
+
+        // key_status --sample 也能验证 V2 WXGF 样本。
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("xwechat_files");
+        fs::create_dir_all(root.join("demo"))?;
+        let data = tmp.path().join("data");
+        let sample = root.join("demo/sample_wxgf.dat");
+        fs::write(&sample, &enc_wxgf)?;
+        let saved = set_key(
+            &root,
+            &data,
+            "demo",
+            &sample,
+            Keys::parse(Some("0123456789abcdef"), Some("5a"))?,
+        )?;
+        assert_eq!(saved.sample_verified, Some(true));
+        let checked = key_status(&root, &data, "demo", false, Some(&sample))?;
+        assert_eq!(checked.sample_verified, Some(true));
+
+        for (brand, expected) in [(b"heic", "heic"), (b"avif", "avif")] {
+            let mut plain = Vec::new();
+            plain.extend_from_slice(&24u32.to_be_bytes());
+            plain.extend_from_slice(b"ftyp");
+            plain.extend_from_slice(brand);
+            plain.extend_from_slice(&0u32.to_be_bytes());
+            plain.extend_from_slice(brand);
+            plain.extend_from_slice(b"mif1");
+            assert_eq!(
+                decode(plain.clone(), &Keys::default())?.image_type,
+                expected
+            );
+            let enc = encrypted(V2, key, &plain, 16, 4, true);
+            let decoded = decode(enc, &keys)?;
+            assert_eq!(decoded.format, "v2");
+            assert_eq!(decoded.image_type, expected);
+            assert_eq!(decoded.bytes, plain);
+            // 截断或非法 box size 必须拒绝。
+            let mut truncated = plain.clone();
+            truncated.truncate(12);
+            assert!(decode(truncated, &Keys::default()).is_err());
+            let mut bad_box = plain;
+            bad_box[..4].copy_from_slice(&999u32.to_be_bytes());
+            assert!(decode(bad_box, &Keys::default()).is_err());
         }
         Ok(())
     }
